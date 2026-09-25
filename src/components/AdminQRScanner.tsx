@@ -21,9 +21,15 @@ interface ScanResult {
 interface AdminQRScannerProps {
   /** Called after a successful verification so parent can refresh data */
   onVerified?: () => void;
+  eventId?: string;
+  spreadsheetId?: string;
 }
 
-export default function AdminQRScanner({ onVerified }: AdminQRScannerProps) {
+export default function AdminQRScanner({
+  onVerified,
+  eventId = 'sharkz-2026',
+  spreadsheetId = '1-SiRyWfFxQATg6mqPzzjuhlFlln9oyAxTCe5ITc52p8',
+}: AdminQRScannerProps) {
   const [scanning, setScanning] = useState(false);
   const [scanResult, setScanResult] = useState<ScanResult | null>(null);
   const [processing, setProcessing] = useState(false);
@@ -62,7 +68,7 @@ export default function AdminQRScanner({ onVerified }: AdminQRScannerProps) {
           return;
         }
 
-        const result = await verifyTicket(ticketNumber);
+        const result = await verifyTicket(ticketNumber, eventId, spreadsheetId);
 
         if (result.status === 'success') {
           if (result.data?.alreadyVerified) {

@@ -31,24 +31,26 @@ function App() {
     <BrowserRouter>
       <AdminAuthProvider>
         <Suspense fallback={<RouteLoader />}>
-        <Routes>
-          {/* Public */}
-          <Route path="/" element={<EventRegistration />} />
-          <Route path="/event/:id" element={<EventPage />} />
+          <Routes>
+            {/* Dynamic Event Registration Routes */}
+            <Route path="/register/:eventId" element={<EventPage />} />
+            <Route path="/register" element={<EventRegistration />} />
+            <Route path="/event/:id" element={<EventPage />} />
+            <Route path="/" element={<EventRegistration />} />
 
-          {/* Admin Auth */}
-          <Route path="/admin" element={<AdminAuth />} />
+            {/* Admin Auth */}
+            <Route path="/admin" element={<AdminAuth />} />
 
-          {/* Protected Admin Dashboard */}
-          <Route
-            path="/admin/dashboard"
-            element={
-              <ProtectedRoute>
-                <AdminDashboard />
-              </ProtectedRoute>
-            }
-          />
-        </Routes>
+            {/* Protected Admin Dashboard */}
+            <Route
+              path="/admin/dashboard"
+              element={
+                <ProtectedRoute>
+                  <AdminDashboard />
+                </ProtectedRoute>
+              }
+            />
+          </Routes>
         </Suspense>
       </AdminAuthProvider>
     </BrowserRouter>

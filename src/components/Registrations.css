@@ -10,6 +10,48 @@
   margin-bottom: 1.5rem;
 }
 
+/* --- Event Selector Bar --- */
+.reg-event-selector-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: #f8f9fa;
+  border: 1px solid #e5e7eb;
+  padding: 0.75rem 1.2rem;
+  border-radius: 12px;
+  margin-bottom: 1.5rem;
+}
+
+.reg-event-selector-label {
+  font-family: var(--font-heading, 'Bebas Neue', sans-serif);
+  font-size: 1.1rem;
+  letter-spacing: 1px;
+  color: #2e3190;
+  white-space: nowrap;
+}
+
+.reg-event-selector-select {
+  flex: 1;
+  max-width: 420px;
+  padding: 0.5rem 0.9rem;
+  border: 1.5px solid #2e3190;
+  border-radius: 8px;
+  font-family: var(--font-body, 'Inter', sans-serif);
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: #1f2937;
+  background: #ffffff;
+  cursor: pointer;
+  outline: none;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+
+.reg-event-selector-select:focus {
+  border-color: #eb4d28;
+  box-shadow: 0 0 0 3px rgba(235, 77, 40, 0.15);
+}
+
+
 .reg-back-btn {
   display: flex;
   align-items: center;
@@ -154,14 +196,46 @@
 }
 
 .reg-qr-pending-badge {
-  background: linear-gradient(135deg, #fefce8, #fef9c3);
-  color: #a16207;
-  border: 1px solid rgba(202, 138, 4, 0.2);
-  box-shadow: 0 1px 4px rgba(202, 138, 4, 0.08);
+  background: #fef9c3;
+  color: #854d0e;
+  border: 1px solid rgba(202, 138, 4, 0.25);
+  box-shadow: 0 1px 4px rgba(202, 138, 4, 0.1);
 }
 
 .reg-qr-pending-badge svg {
   stroke: #ca8a04;
+}
+
+/* --- Attendance Badges --- */
+.reg-attendance-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0.2rem 0.55rem;
+  border-radius: 8px;
+  font-size: 0.65rem;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  transition: all 0.25s ease;
+}
+
+.reg-attendance-badge.yes {
+  background: #dcfce7;
+  color: #15803d;
+  border: 1px solid rgba(22, 163, 74, 0.3);
+}
+
+.reg-attendance-badge.no {
+  background: #f3f4f6;
+  color: #6b7280;
+  border: 1px solid #d1d5db;
+}
+
+.reg-attended-count {
+  background: rgba(16, 185, 129, 0.12);
+  color: #047857;
 }
 
 /* --- Grid --- */
@@ -283,13 +357,28 @@
   padding: 1rem 1.5rem 1.4rem;
 }
 
+.reg-members-header-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 0.8rem;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
 .reg-members-title {
   font-family: var(--font-heading, 'Bebas Neue', sans-serif);
   font-size: 0.95rem;
   letter-spacing: 1.5px;
   color: #2e3190;
-  margin: 0 0 0.8rem;
+  margin: 0;
   text-transform: uppercase;
+}
+
+.reg-members-subtitle {
+  font-size: 0.68rem;
+  color: #9ca3af;
+  font-style: italic;
 }
 
 .reg-members-list {
@@ -301,16 +390,67 @@
 .reg-member-row {
   display: flex;
   gap: 0.75rem;
-  align-items: flex-start;
+  align-items: center;
   padding: 0.6rem 0.75rem;
   background: #f8f9fa;
   border-radius: 10px;
-  transition: background 0.2s ease, transform 0.2s ease;
+  border: 1px solid transparent;
+  transition: background 0.2s ease, transform 0.2s ease, border-color 0.2s ease;
 }
 
 .reg-member-row:hover {
-  background: #eef0f9;
-  transform: translateX(4px);
+  background: #f0f3ff;
+  border-color: rgba(46, 49, 144, 0.12);
+  transform: translateX(3px);
+}
+
+.reg-member-resend-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: #ffffff;
+  border: 1px solid #2e3190;
+  color: #2e3190;
+  font-family: var(--font-body, 'Inter', sans-serif);
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 0.3rem 0.65rem;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: all 0.2s ease;
+}
+
+.reg-member-resend-btn:hover:not(:disabled) {
+  background: #2e3190;
+  color: #ffffff;
+  box-shadow: 0 2px 6px rgba(46, 49, 144, 0.2);
+}
+
+.reg-member-resend-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.reg-member-spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 2px solid rgba(46, 49, 144, 0.2);
+  border-top-color: #2e3190;
+  border-radius: 50%;
+  animation: reg-spin 0.6s linear infinite;
+}
+
+.reg-action-qr.is-resend {
+  background: linear-gradient(135deg, #4f46e5, #4338ca);
+  border-color: #3730a3;
+}
+
+.reg-action-qr.is-resend:hover:not(:disabled) {
+  background: linear-gradient(135deg, #4338ca, #3730a3);
+  box-shadow: 0 4px 12px rgba(79, 70, 229, 0.3);
 }
 
 .reg-member-num {
