@@ -6,7 +6,6 @@ import {
   createContext,
   useContext,
   useState,
-  useEffect,
   useCallback,
   type ReactNode,
 } from 'react';
@@ -33,12 +32,7 @@ export function AdminAuthProvider({ children }: { children: ReactNode }) {
   // Synchronous initializer — reads localStorage before first render
   // so ProtectedRoute sees the real auth state immediately.
   const [session, setSession] = useState<AdminSession | null>(() => getSession());
-  const [isLoading, setIsLoading] = useState(true);
-
-  // Mark loading complete after first render
-  useEffect(() => {
-    setIsLoading(false);
-  }, []);
+  const [isLoading] = useState(false);
 
   const login = useCallback((newSession: AdminSession) => {
     saveSession(newSession);

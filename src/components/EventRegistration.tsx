@@ -1,29 +1,34 @@
 import { useState, useCallback, useEffect, type FormEvent, type ChangeEvent } from 'react';
-import { submitFormToGAS, prepareFormData, fetchRegisteredSlots, getRegistrationStatus } from '../services';
+import {
+  submitFormToGAS,
+  prepareFormData,
+  getRegistrationStatus,
+  fetchRegisteredStats,
+  fetchRegistrationsFromGAS,
+} from '../services/googleAppsScript';
+import {
+  submitRegistrationToFirestore,
+  getRegistrationsFromFirestore,
+} from '../services/firestoreEventService';
 import { signInWithGoogle, signOutUser, type VerifiedUser } from '../services/authService';
+import type { RegistrationSubmission } from '../types/event';
 import './EventRegistration.css';
 
-/* ===== Configuration ===== */
+/* ===== Event Configuration ===== */
 const EVENT_CONFIG = {
-  title: 'STRAT-A-THON 1.0',
+  title: 'SharkZ',
+  tagline: 'Where Gen Z Ideas Make Waves',
   description:
-    'STRAT-A-THON 1.0 is a 24-hour hackathon organized by the Techie-Blazers Club of Vishnu Institute of Technology, where strategy meets innovation. Scheduled for March 4\u20135 at C Block, the event challenges teams of four to brainstorm, build, and battle it out with impactful ideas.\nIt\u2019s a high-energy platform for smart minds to collaborate, compete, and turn bold strategies into real-world solutions.',
-  totalSlots: 500,
-  maxTeamSize: 4,
+    'SharkZ is an elite startup pitch event organized by the Department of Computer Science & Business Systems (CSBS), Vishnu Institute of Technology.',
+  eventDate: '26 September 2026',
+  venue: 'VIT Bhimavaram',
+  maxTeams: 15,
+  maxParticipants: 60,
+  spreadsheetId: '1-SiRyWfFxQATg6mqPzzjuhlFlln9oyAxTCe5ITc52p8',
 };
 
-const BRANCHES = [
-  'CS & BS',
-  'CSE',
-  'IT',
-  'ECE',
-  'EEE',
-  'ME',
-  'CE',
-  'AIML',
-  'AIDS'
-];
-
+const ELIGIBLE_YEARS = ['2nd Year CSBS', '3rd Year CSBS'];
+const ELIGIBLE_BRANCHES = ['CSBS', 'CS & BS'];
 const SECTIONS = ['A', 'B', 'C', 'D'];
 
 /* ===== Types ===== */
@@ -31,6 +36,7 @@ interface TeamMember {
   name: string;
   email: string;
   phone: string;
+  year: string;
   branch: string;
   section: string;
 }
@@ -39,17 +45,19 @@ interface FormData {
   leaderName: string;
   email: string;
   phone: string;
+  year: string;
   branch: string;
   section: string;
   teamName: string;
-  teamSize: number;
-  teamMembers: TeamMember[];
+  teamSize: number; // 3 or 4
+  teamMembers: TeamMember[]; // length = teamSize - 1
 }
 
 interface TeamMemberError {
   name?: string;
   email?: string;
   phone?: string;
+  year?: string;
   branch?: string;
   section?: string;
 }
@@ -58,12 +66,13 @@ interface FormErrors {
   leaderName?: string;
   email?: string;
   phone?: string;
+  year?: string;
   branch?: string;
   section?: string;
   teamName?: string;
   teamSize?: string;
   teamMembers?: TeamMemberError[];
-  duplicateEmails?: string;
+  duplicateError?: string;
 }
 
 type AlertState = {
@@ -73,64 +82,132 @@ type AlertState = {
   registrationData?: {
     registrationId: string;
     ticketNumber: string;
+    teamName: string;
+    teamSize: number;
   };
 } | null;
 
-/* ===== Initial State ===== */
+/* ===== Initial Form State ===== */
 const initialFormData: FormData = {
   leaderName: '',
   email: '',
   phone: '',
-  branch: '',
-  section: '',
+  year: '2nd Year CSBS',
+  branch: 'CSBS',
+  section: 'A',
   teamName: '',
-  teamSize: 1,
-  teamMembers: [],
+  teamSize: 4, // Default 4 members (options: 3 or 4 members, max 4)
+  teamMembers: [
+    { name: '', email: '', phone: '', year: '2nd Year CSBS', branch: 'CSBS', section: 'A' },
+    { name: '', email: '', phone: '', year: '2nd Year CSBS', branch: 'CSBS', section: 'A' },
+    { name: '', email: '', phone: '', year: '2nd Year CSBS', branch: 'CSBS', section: 'A' },
+  ],
 };
 
-/* ===== Helpers ===== */
+/* ===== Validation Helpers ===== */
 const isValidEmail = (email: string): boolean =>
-  /^[^\s@]+@vishnu\.edu\.in$/i.test(email);
+  /^[^\s@]+@vishnu\.edu\.in$/i.test(email.trim());
 
 const isValidPhone = (phone: string): boolean =>
   /^\d{10}$/.test(phone.replace(/[\s\-()]/g, ''));
 
-/* ===== Component ===== */
 export default function EventRegistration() {
   const [formData, setFormData] = useState<FormData>(initialFormData);
   const [errors, setErrors] = useState<FormErrors>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [alert, setAlert] = useState<AlertState>(null);
-  const [registeredSlots, setRegisteredSlots] = useState(0);
+
+  /* --- Registrations capacity & stats state --- */
+  const [existingRegistrations, setExistingRegistrations] = useState<RegistrationSubmission[]>([]);
+  const [registeredTeamsCount, setRegisteredTeamsCount] = useState(0);
+  const [registeredParticipantsCount, setRegisteredParticipantsCount] = useState(0);
   const [slotsLoading, setSlotsLoading] = useState(true);
 
   /* --- Registration open/closed status --- */
   const [registrationOpen, setRegistrationOpen] = useState(true);
   const [regStatusLoading, setRegStatusLoading] = useState(true);
 
-  /* --- Email verification state (Google Auth) --- */
+  /* --- Google Auth state --- */
   const [emailVerified, setEmailVerified] = useState(false);
   const [emailVerifying, setEmailVerifying] = useState(false);
   const [emailVerifyError, setEmailVerifyError] = useState<string | null>(null);
   const [verifiedUser, setVerifiedUser] = useState<VerifiedUser | null>(null);
 
-  /* --- Fetch live slot count from backend --- */
-  const loadSlots = useCallback(async () => {
+  /* --- Fetch live registration capacity stats (Google Spreadsheet + Firestore) --- */
+  const loadStats = useCallback(async () => {
     try {
-      const count = await fetchRegisteredSlots();
-      setRegisteredSlots(count);
-    } catch {
-      // Silently fail — keep last known value
+      setSlotsLoading(true);
+      let teamCount = 0;
+      let participantCount = 0;
+      let gasDataFetched = false;
+
+      // 1. Fetch live data directly from the Google Spreadsheet via Apps Script
+      try {
+        const gasRegs = await fetchRegistrationsFromGAS('sharkz-2026', EVENT_CONFIG.spreadsheetId, 'SharkZ');
+        if (Array.isArray(gasRegs)) {
+          // Filter valid rows
+          const validRegs = gasRegs.filter((r) => r.teamName?.trim() || r.registrationId?.trim() || r.ticketNumber?.trim());
+          gasDataFetched = true;
+          teamCount = validRegs.length;
+          participantCount = validRegs.reduce((sum, r) => sum + (Number(r.teamSize) || (r.members ? r.members.length : 4)), 0);
+          setExistingRegistrations(validRegs.map((r) => ({
+            registrationId: r.registrationId || '',
+            ticketNumber: r.ticketNumber || '',
+            eventId: 'sharkz-2026',
+            eventName: 'SharkZ',
+            submittedAt: r.timestamp || '',
+            formData: {
+              teamName: r.teamName,
+              email: r.members?.[0]?.email || '',
+              phone: r.members?.[0]?.phone || '',
+              leaderName: r.members?.[0]?.name || '',
+            },
+            teamMembers: r.members?.slice(1) || [],
+            verified: Boolean(r.isVerified),
+          })));
+        } else {
+          // If registrations array is empty, check slot totals from the sheet
+          const stats = await fetchRegisteredStats('sharkz-2026', EVENT_CONFIG.spreadsheetId);
+          if (stats.totalTeams > 0 || stats.totalRegistered > 0) {
+            gasDataFetched = true;
+            teamCount = stats.totalTeams;
+            participantCount = stats.totalRegistered;
+          }
+        }
+      } catch (gasErr) {
+        console.warn('Apps Script stats fetch:', gasErr);
+      }
+
+      // 2. If Google Spreadsheet has 0 or failed, fallback to Firestore
+      if (!gasDataFetched) {
+        const firestoreRegs = await getRegistrationsFromFirestore('sharkz-2026');
+        teamCount = firestoreRegs.length;
+        participantCount = firestoreRegs.reduce((sum, r) => {
+          const size = Number(r.formData?.teamSize || (r.teamMembers ? r.teamMembers.length + 1 : 4));
+          return sum + size;
+        }, 0);
+        setExistingRegistrations(firestoreRegs);
+      }
+
+      setRegisteredTeamsCount(teamCount);
+      setRegisteredParticipantsCount(participantCount);
+    } catch (err) {
+      console.warn('Failed to fetch SharkZ registration stats:', err);
     } finally {
       setSlotsLoading(false);
     }
   }, []);
 
+  // Initial load + periodic auto-refresh every 15s so spreadsheet edits reflect in real time
   useEffect(() => {
-    loadSlots();
-  }, [loadSlots]);
+    loadStats();
+    const interval = setInterval(() => {
+      loadStats();
+    }, 15000);
+    return () => clearInterval(interval);
+  }, [loadStats]);
 
-  /* --- Check registration status --- */
+  /* --- Check Admin registration status --- */
   useEffect(() => {
     const checkStatus = async () => {
       try {
@@ -138,7 +215,6 @@ export default function EventRegistration() {
         const status = await getRegistrationStatus();
         setRegistrationOpen(status.registrationOpen);
       } catch {
-        // Default to open if status check fails
         setRegistrationOpen(true);
       } finally {
         setRegStatusLoading(false);
@@ -147,9 +223,11 @@ export default function EventRegistration() {
     checkStatus();
   }, []);
 
-  const remainingSlots = EVENT_CONFIG.totalSlots - registeredSlots;
-  const slotsPercent =
-    (registeredSlots / EVENT_CONFIG.totalSlots) * 100;
+  // Compute remaining team slots — strictly 15 teams limit (each team has 3–4 members)
+  const isCapacityFull = registeredTeamsCount >= EVENT_CONFIG.maxTeams;
+  const isRegistrationClosed = !registrationOpen || isCapacityFull;
+  const remainingTeamSlots = Math.max(0, EVENT_CONFIG.maxTeams - registeredTeamsCount);
+  const slotsPercent = Math.min(100, Math.round((registeredTeamsCount / EVENT_CONFIG.maxTeams) * 100));
 
   /* --- Google Sign-In verification handler --- */
   const handleVerifyEmail = useCallback(async () => {
@@ -158,8 +236,6 @@ export default function EventRegistration() {
 
     try {
       const user = await signInWithGoogle();
-
-      // Auto-fill the form with Google account data
       setVerifiedUser(user);
       setFormData((prev) => ({
         ...prev,
@@ -169,9 +245,7 @@ export default function EventRegistration() {
       setEmailVerified(true);
       setErrors((prev) => ({ ...prev, email: undefined, leaderName: undefined }));
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : 'Sign-in failed. Please try again.';
-      // Ignore popup-closed-by-user
+      const message = err instanceof Error ? err.message : 'Sign-in failed. Please try again.';
       if (message.includes('popup-closed-by-user') || message.includes('cancelled')) {
         setEmailVerifyError(null);
       } else {
@@ -182,7 +256,7 @@ export default function EventRegistration() {
     }
   }, []);
 
-  /* --- Reset verification (sign out & clear) --- */
+  /* --- Reset verification --- */
   const handleResetVerification = useCallback(async () => {
     try { await signOutUser(); } catch { /* ignore */ }
     setEmailVerified(false);
@@ -191,49 +265,48 @@ export default function EventRegistration() {
     setFormData((prev) => ({ ...prev, email: '', leaderName: '' }));
   }, []);
 
-  /* --- Field change handler --- */
+  /* --- Field Change Handler --- */
   const handleChange = useCallback(
-    (e: ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
-      const { name, value } = e.target;
+    (e: ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
+      const { name, value, type } = e.target;
+      const checked = (e.target as HTMLInputElement).checked;
 
       setFormData((prev) => {
-        const updated = { ...prev, [name]: value };
+        const updated = { ...prev, [name]: type === 'checkbox' ? checked : value };
 
-        // Dynamically resize team members array when team size changes
+        // Handle teamSize change (strictly 3 or 4!)
         if (name === 'teamSize') {
-          const size = parseInt(value, 10) || 1;
-          updated.teamSize = size;
-          const additionalCount = Math.max(0, size - 1);
+          const newSize = parseInt(value, 10) || 3;
+          updated.teamSize = newSize;
+          const extraNeeded = newSize - 1;
           const current = prev.teamMembers;
 
-          if (additionalCount > current.length) {
-            // Add new empty members
+          if (extraNeeded > current.length) {
             updated.teamMembers = [
               ...current,
-              ...Array.from({ length: additionalCount - current.length }, () => ({
+              ...Array.from({ length: extraNeeded - current.length }, () => ({
                 name: '',
                 email: '',
                 phone: '',
-                branch: '',
-                section: '',
+                year: '2nd Year CSBS',
+                branch: 'CSBS',
+                section: 'A',
               })),
             ];
           } else {
-            // Trim excess members
-            updated.teamMembers = current.slice(0, additionalCount);
+            updated.teamMembers = current.slice(0, extraNeeded);
           }
         }
 
         return updated;
       });
 
-      // Clear field-level error on change
-      setErrors((prev) => ({ ...prev, [name]: undefined }));
+      setErrors((prev) => ({ ...prev, [name]: undefined, duplicateError: undefined }));
     },
-    [],
+    []
   );
 
-  /* --- Team member field change --- */
+  /* --- Member Field Change --- */
   const handleMemberChange = useCallback(
     (index: number, field: keyof TeamMember, value: string) => {
       setFormData((prev) => {
@@ -242,24 +315,24 @@ export default function EventRegistration() {
         return { ...prev, teamMembers: members };
       });
 
-      // Clear specific member error
       setErrors((prev) => {
         if (!prev.teamMembers) return prev;
         const memberErrors = [...prev.teamMembers];
         if (memberErrors[index]) {
           memberErrors[index] = { ...memberErrors[index], [field]: undefined };
         }
-        return { ...prev, teamMembers: memberErrors };
+        return { ...prev, teamMembers: memberErrors, duplicateError: undefined };
       });
     },
-    [],
+    []
   );
 
-  /* --- Validation --- */
+  /* --- Comprehensive Form Validation --- */
   const validate = useCallback((): boolean => {
     const newErrors: FormErrors = {};
     let isValid = true;
 
+    // Leader validation
     if (!formData.leaderName.trim()) {
       newErrors.leaderName = 'Team leader name is required';
       isValid = false;
@@ -278,37 +351,41 @@ export default function EventRegistration() {
       newErrors.phone = 'Enter a valid 10-digit phone number';
       isValid = false;
     }
-    if (!formData.branch) {
-      newErrors.branch = 'Please select a branch';
+    if (!ELIGIBLE_YEARS.includes(formData.year)) {
+      newErrors.year = 'Eligibility restricted to 2nd & 3rd Year CSBS';
       isValid = false;
     }
-    if (!formData.section) {
-      newErrors.section = 'Please select a section';
+    if (!ELIGIBLE_BRANCHES.includes(formData.branch)) {
+      newErrors.branch = 'Eligibility restricted to CSBS students';
       isValid = false;
     }
 
-    // Team name required when team size > 1
-    if (formData.teamSize > 1 && !formData.teamName.trim()) {
+    // Team Setup validation
+    if (!formData.teamName.trim()) {
       newErrors.teamName = 'Team name is required';
       isValid = false;
     }
 
-    // Collect all emails for duplicate check
-    const allEmails: string[] = [];
-    if (formData.email.trim()) {
-      allEmails.push(formData.email.trim().toLowerCase());
+    if (formData.teamSize !== 3 && formData.teamSize !== 4) {
+      newErrors.teamSize = 'Team size must be strictly 3 or 4 members';
+      isValid = false;
     }
 
-    // Validate team members — ALL fields required
+    // Team Members validation
     const memberErrors: TeamMemberError[] = [];
+    const allEmails: string[] = [formData.email.trim().toLowerCase()];
+    const allPhones: string[] = [formData.phone.replace(/[\s\-()]/g, '')];
+
     formData.teamMembers.forEach((member, idx) => {
       const mErr: TeamMemberError = {};
+      const num = idx + 2;
+
       if (!member.name.trim()) {
-        mErr.name = `Member ${idx + 2} name is required`;
+        mErr.name = `Member ${num} name is required`;
         isValid = false;
       }
       if (!member.email.trim()) {
-        mErr.email = `Member ${idx + 2} email is required`;
+        mErr.email = `Member ${num} email is required`;
         isValid = false;
       } else if (!isValidEmail(member.email)) {
         mErr.email = 'Only @vishnu.edu.in emails are allowed';
@@ -316,70 +393,117 @@ export default function EventRegistration() {
       } else {
         allEmails.push(member.email.trim().toLowerCase());
       }
+
       if (!member.phone.trim()) {
-        mErr.phone = `Member ${idx + 2} phone is required`;
+        mErr.phone = `Member ${num} phone is required`;
         isValid = false;
       } else if (!isValidPhone(member.phone)) {
         mErr.phone = 'Enter a valid 10-digit phone number';
         isValid = false;
+      } else {
+        allPhones.push(member.phone.replace(/[\s\-()]/g, ''));
       }
-      if (!member.branch) {
-        mErr.branch = `Please select a branch`;
+
+      if (!ELIGIBLE_YEARS.includes(member.year)) {
+        mErr.year = 'Only 2nd & 3rd Year CSBS eligible';
         isValid = false;
       }
-      if (!member.section) {
-        mErr.section = `Please select a section`;
+      if (!ELIGIBLE_BRANCHES.includes(member.branch)) {
+        mErr.branch = 'Only CSBS students eligible';
         isValid = false;
       }
+
       memberErrors.push(mErr);
     });
 
-    if (memberErrors.some((e) => e.name || e.email || e.phone || e.branch || e.section)) {
+    if (memberErrors.some((e) => e.name || e.email || e.phone || e.year || e.branch)) {
       newErrors.teamMembers = memberErrors;
     }
 
-    // Check for duplicate emails within the form
+    // Check duplicate emails & phones within the form
     const emailSet = new Set<string>();
     for (const email of allEmails) {
       if (emailSet.has(email)) {
-        newErrors.duplicateEmails = `Duplicate email found: ${email}. Each person must use a unique email.`;
+        newErrors.duplicateError = `Duplicate email found within team: ${email}. Each person must use a unique email.`;
         isValid = false;
         break;
       }
       emailSet.add(email);
     }
 
+    const phoneSet = new Set<string>();
+    for (const phone of allPhones) {
+      if (phoneSet.has(phone)) {
+        newErrors.duplicateError = `Duplicate phone number found within team: ${phone}.`;
+        isValid = false;
+        break;
+      }
+      phoneSet.add(phone);
+    }
+
+    // Check duplicate registrations against database (Team name, emails, phone numbers)
+    const normalizedTeamName = formData.teamName.trim().toLowerCase();
+    for (const reg of existingRegistrations) {
+      if (reg.formData?.teamName?.trim().toLowerCase() === normalizedTeamName) {
+        newErrors.duplicateError = `Team name "${formData.teamName}" is already registered. Please choose a different team name.`;
+        isValid = false;
+        break;
+      }
+
+      const regEmails: string[] = [];
+      const regPhones: string[] = [];
+
+      if (reg.formData?.email) regEmails.push(reg.formData.email.trim().toLowerCase());
+      if (reg.formData?.phone) regPhones.push(reg.formData.phone.replace(/[\s\-()]/g, ''));
+
+      (reg.teamMembers || []).forEach((m) => {
+        if (m.email) regEmails.push(m.email.trim().toLowerCase());
+        if (m.phone) regPhones.push(m.phone.replace(/[\s\-()]/g, ''));
+      });
+
+      for (const email of allEmails) {
+        if (regEmails.includes(email)) {
+          newErrors.duplicateError = `Email ${email} is already registered under team "${reg.formData?.teamName || 'another team'}".`;
+          isValid = false;
+          break;
+        }
+      }
+      if (!isValid) break;
+
+      for (const phone of allPhones) {
+        if (regPhones.includes(phone)) {
+          newErrors.duplicateError = `Phone number ${phone} is already registered under team "${reg.formData?.teamName || 'another team'}".`;
+          isValid = false;
+          break;
+        }
+      }
+      if (!isValid) break;
+    }
+
     setErrors(newErrors);
     return isValid;
-  }, [formData]);
+  }, [formData, existingRegistrations]);
 
-  /* --- Submit --- */
+  /* --- Form Submit Handler --- */
   const handleSubmit = useCallback(
     async (e: FormEvent) => {
       e.preventDefault();
       setAlert(null);
 
-      // Double-check registration status before submitting
-      try {
-        const status = await getRegistrationStatus();
-        if (!status.registrationOpen) {
-          setRegistrationOpen(false);
-          setAlert({
-            type: 'error',
-            title: 'Registrations Closed',
-            message: 'Registrations have been closed by the admin. No new submissions are being accepted.',
-          });
-          return;
-        }
-      } catch {
-        // If status check fails, allow submission (backend will enforce)
+      if (isRegistrationClosed) {
+        setAlert({
+          type: 'error',
+          title: 'Registrations Closed',
+          message: 'All 15 team slots have been filled.',
+        });
+        return;
       }
 
       if (!validate()) {
         setAlert({
           type: 'error',
           title: 'Validation failed',
-          message: 'Please correct the highlighted fields and try again.',
+          message: errors.duplicateError || 'Please correct the highlighted fields and try again.',
         });
         return;
       }
@@ -387,83 +511,88 @@ export default function EventRegistration() {
       setIsSubmitting(true);
 
       try {
-        // Prepare form data
-        const preparedData = prepareFormData(
-          formData.leaderName,
-          formData.email,
-          formData.phone,
-          formData.branch,
-          formData.section,
-          formData.teamName,
-          formData.teamSize,
-          formData.teamMembers,
-          EVENT_CONFIG.title,
-          EVENT_CONFIG.description,
+        // 1. Submit to Firestore
+        const firestoreRes = await submitRegistrationToFirestore(
+          'sharkz-2026',
+          'SharkZ',
+          {
+            leaderName: formData.leaderName,
+            email: formData.email,
+            phone: formData.phone,
+            year: formData.year,
+            branch: formData.branch,
+            section: formData.section,
+            teamName: formData.teamName,
+            teamSize: formData.teamSize,
+          },
+          formData.teamMembers
         );
 
-        // Submit to Google Apps Script
-        const response = await submitFormToGAS(preparedData);
+        // 2. Submit to Apps Script (Spreadsheet, Backup & Email service)
+        submitFormToGAS(
+          prepareFormData(
+            formData.leaderName,
+            formData.email,
+            formData.phone,
+            formData.branch,
+            formData.section,
+            formData.teamName,
+            formData.teamSize,
+            formData.teamMembers,
+            'SharkZ',
+            EVENT_CONFIG.description,
+            'sharkz-2026',
+            '1-SiRyWfFxQATg6mqPzzjuhlFlln9oyAxTCe5ITc52p8'
+          )
+        ).catch((gasErr) => console.warn('Apps Script sync warning:', gasErr));
 
-        setIsSubmitting(false);
+        // Display Success Alert
+        setAlert({
+          type: 'success',
+          title: 'REGISTRATION SUCCESSFUL',
+          message: `Welcome to SharkZ! Your team "${formData.teamName}" has successfully secured a SharkZ registration slot.`,
+          registrationData: {
+            registrationId: firestoreRes.registrationId,
+            ticketNumber: firestoreRes.ticketNumber,
+            teamName: formData.teamName,
+            teamSize: formData.teamSize,
+          },
+        });
 
-        if (response.success) {
-          setAlert({
-            type: 'success',
-            title: 'Registration successful!',
-            message: response.message,
-            registrationData: response.data?.registrationId ? {
-              registrationId: response.data.registrationId,
-              ticketNumber: response.data.ticketNumber,
-            } : undefined,
-          });
+        // Reset form after successful submission
+        setFormData(initialFormData);
+        setErrors({});
+        setEmailVerified(false);
+        setEmailVerifyError(null);
+        setVerifiedUser(null);
+        try { await signOutUser(); } catch { /* ignore */ }
 
-          // Reset form after successful submission
-          setFormData(initialFormData);
-          setErrors({});
-          setEmailVerified(false);
-          setEmailVerifyError(null);
-          setVerifiedUser(null);
-          try { await signOutUser(); } catch { /* ignore */ }
-
-          // Refresh slot count after registration
-          loadSlots();
-
-          // Auto-dismiss success alert after 15 seconds
-          setTimeout(() => setAlert(null), 15000);
-        } else {
-          setAlert({
-            type: 'error',
-            title: 'Submission failed',
-            message: response.message,
-          });
-        }
+        loadStats();
       } catch (error) {
-        setIsSubmitting(false);
         setAlert({
           type: 'error',
           title: 'Error',
-          message:
-            error instanceof Error
-              ? error.message
-              : 'An unexpected error occurred. Please try again.',
+          message: error instanceof Error ? error.message : 'An unexpected error occurred. Please try again.',
         });
+      } finally {
+        setIsSubmitting(false);
       }
     },
-    [validate, formData],
+    [formData, validate, isRegistrationClosed, errors.duplicateError, loadStats]
   );
 
-  /* ===== Render ===== */
   return (
     <div className="registration-page">
       {/* --- Registrations Closed Overlay --- */}
-      {!regStatusLoading && !registrationOpen && (
+      {!regStatusLoading && isRegistrationClosed && (
         <div className="reg-closed-overlay">
           <div className="reg-closed-popup">
             <div className="reg-closed-icon">🚫</div>
-            <h2>Registrations Closed</h2>
+            <h2>Registration Closed</h2>
             <p>
-              Registrations for <strong>{EVENT_CONFIG.title}</strong> are currently closed.
-              Please check back later or contact the organizers for more information.
+              <strong>All 15 team slots have been filled.</strong>
+              <br /><br />
+              Thank you for your interest in SharkZ.
             </p>
             <div className="reg-closed-contact">
               <span>📧</span>
@@ -477,13 +606,14 @@ export default function EventRegistration() {
       <header className="event-header">
         <div className="event-badge">
           <span className="pulse-dot" />
-          {regStatusLoading ? 'Checking status...' : registrationOpen ? 'Registrations Open' : 'Registrations Closed'}
+          {regStatusLoading ? 'Checking status...' : isRegistrationClosed ? 'Registrations Closed' : 'Registrations Open'}
         </div>
-        <h1>{EVENT_CONFIG.title}</h1>
-        <p style={{ whiteSpace: 'pre-line' }}>{EVENT_CONFIG.description}</p>
+        <h1>SharkZ</h1>
+        <p><strong>{EVENT_CONFIG.tagline}</strong></p>
+        <p style={{ marginTop: '0.5rem' }}>{EVENT_CONFIG.description}</p>
       </header>
 
-      {/* --- Slots Banner --- */}
+      {/* --- Dynamic Capacity Slots Banner (Existing UI) --- */}
       <div className="slots-banner">
         <span className="slots-icon">🎟️</span>
         <span className="slots-text">
@@ -491,8 +621,9 @@ export default function EventRegistration() {
             <span>Loading slots...</span>
           ) : (
             <>
-              <span className="slots-count">{remainingSlots}</span> slots remaining
-              out of {EVENT_CONFIG.totalSlots}
+              <span className="slots-count">{registeredTeamsCount} / {EVENT_CONFIG.maxTeams}</span> Teams Registered
+              ({registeredParticipantsCount} / {EVENT_CONFIG.maxParticipants} Participants) &bull;{' '}
+              <span className="slots-count">{remainingTeamSlots}</span> Team Slots Remaining
             </>
           )}
         </span>
@@ -504,12 +635,58 @@ export default function EventRegistration() {
         </div>
       </div>
 
-      {/* --- Card --- */}
+      {/* --- Event Guidelines Section --- */}
+      <div className="registration-card" style={{ marginBottom: '2rem' }}>
+        <h2 className="card-title">📌 EVENT GUIDELINES</h2>
+        
+        <div style={{ display: 'grid', gap: '1rem', marginTop: '1.25rem', fontSize: '0.95rem', lineHeight: '1.6', color: 'var(--text-secondary)' }}>
+          <div>
+            <strong>Team Size:</strong> Each team must have <strong>3–4 members</strong>.
+          </div>
+          <div>
+            <strong>Eligibility:</strong> Open to <strong>2nd & 3rd year CSBS students</strong>. Students from both years can form a combined team.
+          </div>
+          <div>
+            <strong>Event Date:</strong> <strong>26 September 2026</strong>.
+          </div>
+          <div>
+            <strong>Prototype:</strong> Teams must have a <strong>fully developed and functional prototype</strong> ready by the event date.
+          </div>
+          <div>
+            <strong>Pitching & Evaluation:</strong> Only pitching and evaluation will be conducted on <strong>26th September</strong>. There will be <strong>no development time</strong> during the event.
+          </div>
+          <div>
+            <strong>Pitch Focus:</strong> The pitch should mainly highlight the business model and revenue model, along with the problem, solution, target users, market potential, and scalability.
+          </div>
+          <div>
+            <strong>Originality:</strong> Teams are expected to present an innovative and practical idea with real-world value.
+          </div>
+          <div>
+            <strong>Registration:</strong> Slots will be allotted on a <strong>First Come, First Served (FCFS)</strong> basis.
+          </div>
+        </div>
+
+        {/* Highlight Message */}
+        <div style={{
+          marginTop: '1.5rem',
+          padding: '1rem 1.25rem',
+          background: 'var(--bg-secondary, #f0f0ff)',
+          borderLeft: '4px solid var(--primary, #2e3190)',
+          borderRadius: '8px',
+          fontWeight: 600,
+          color: 'var(--primary, #2e3190)',
+          fontStyle: 'italic',
+        }}>
+          “Come with a working prototype. Leave with a business worth pitching.”
+        </div>
+      </div>
+
+      {/* --- Registration Form Card --- */}
       <div className="registration-card">
         <h2 className="card-title">Register Your Team</h2>
-        <p className="card-subtitle">Fill in the details below to secure your spot</p>
+        <p className="card-subtitle">Fill in the details below to secure your SharkZ registration slot (FCFS)</p>
 
-        {/* Alert Messages */}
+        {/* Alert Messages & Confirmation Ticket Modal */}
         {alert && (
           <div className={`alert alert-${alert.type}`}>
             <span className="alert-icon">
@@ -517,18 +694,33 @@ export default function EventRegistration() {
             </span>
             <div className="alert-content">
               <strong>{alert.title}</strong>
-              {alert.message}
+              <p>{alert.message}</p>
+
               {alert.type === 'success' && alert.registrationData && (
-                <div className="registration-details">
+                <div className="registration-details" style={{ marginTop: '1rem' }}>
                   <div className="reg-detail-row">
-                    <span className="reg-detail-label">Registration ID</span>
-                    <span className="reg-detail-value reg-id">{alert.registrationData.registrationId}</span>
+                    <span className="reg-detail-label">Team Name</span>
+                    <span className="reg-detail-value">{alert.registrationData.teamName}</span>
                   </div>
                   <div className="reg-detail-row">
-                    <span className="reg-detail-label">Ticket Number</span>
+                    <span className="reg-detail-label">Registration ID / Ticket</span>
                     <span className="reg-detail-value ticket-no">{alert.registrationData.ticketNumber}</span>
                   </div>
-                  <p className="reg-detail-note">📧 A confirmation email has been sent to your inbox. Please save these details for check-in at the venue.</p>
+                  <div className="reg-detail-row">
+                    <span className="reg-detail-label">Team Size</span>
+                    <span className="reg-detail-value">{alert.registrationData.teamSize} Members</span>
+                  </div>
+                  <div className="reg-detail-row">
+                    <span className="reg-detail-label">Event Date</span>
+                    <span className="reg-detail-value">26 September 2026</span>
+                  </div>
+                  <div className="reg-detail-row">
+                    <span className="reg-detail-label">Venue</span>
+                    <span className="reg-detail-value">VIT Bhimavaram</span>
+                  </div>
+                  <p className="reg-detail-note" style={{ marginTop: '0.75rem' }}>
+                    📧 Your team has successfully secured a SharkZ registration slot. Please save your Ticket Number ({alert.registrationData.ticketNumber}) for event day check-in.
+                  </p>
                 </div>
               )}
             </div>
@@ -543,14 +735,14 @@ export default function EventRegistration() {
         )}
 
         <form onSubmit={handleSubmit} noValidate>
-          {/* --- Leader Info --- */}
+          {/* --- Step 1: Team Leader Info --- */}
           <div className="form-section">
             <div className="section-label">
               <span className="section-icon">👤</span>
-              Team Leader Info
+              Team Leader Info (Member 1)
             </div>
 
-            {/* --- Google Sign-In Verification --- */}
+            {/* Google Verification */}
             {!emailVerified ? (
               <div className="google-auth-section">
                 <p className="auth-prompt">Sign in with your college Google account to verify your identity</p>
@@ -558,7 +750,7 @@ export default function EventRegistration() {
                   type="button"
                   className="google-signin-btn"
                   onClick={handleVerifyEmail}
-                  disabled={emailVerifying}
+                  disabled={emailVerifying || isRegistrationClosed}
                 >
                   {emailVerifying ? (
                     <>
@@ -583,17 +775,11 @@ export default function EventRegistration() {
                 <p className="auth-domain-note">Only <strong>@vishnu.edu.in</strong> accounts are accepted</p>
               </div>
             ) : (
-              /* --- Verified leader section with phone --- */
               <div className="verified-leader-section">
                 <div className="verified-user-card">
                   <div className="verified-user-info">
                     {verifiedUser?.photoURL && (
-                      <img
-                        src={verifiedUser.photoURL}
-                        alt=""
-                        className="verified-user-photo"
-                        referrerPolicy="no-referrer"
-                      />
+                      <img src={verifiedUser.photoURL} alt="" className="verified-user-photo" referrerPolicy="no-referrer" />
                     )}
                     <div className="verified-user-details">
                       <span className="verified-user-name">{formData.leaderName}</span>
@@ -607,21 +793,12 @@ export default function EventRegistration() {
                       Verified
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    className="change-account-btn"
-                    onClick={handleResetVerification}
-                  >
-                    Change account
-                  </button>
+                  <button type="button" className="change-account-btn" onClick={handleResetVerification}>Change account</button>
                 </div>
 
-                {/* Phone number — required after verification */}
                 <div className="verified-phone-section">
                   <div className="form-group">
-                    <label htmlFor="phone">
-                      📞 Phone Number <span className="required">*</span>
-                    </label>
+                    <label htmlFor="phone">📞 Phone Number <span className="required">*</span></label>
                     <div className="phone-input-wrapper">
                       <span className="phone-prefix">+91</span>
                       <input
@@ -642,7 +819,6 @@ export default function EventRegistration() {
             )}
           </div>
 
-          {/* --- Locked overlay when email not verified --- */}
           {!emailVerified && (
             <div className="form-locked-notice">
               <span className="lock-icon">🔒</span>
@@ -650,18 +826,29 @@ export default function EventRegistration() {
             </div>
           )}
 
-          {/* --- Academic Info --- */}
-          <fieldset className="form-section" disabled={!emailVerified}>
-            <div className="section-label">
-              <span className="section-icon">🎓</span>
-              Academic Details
-            </div>
-
+          {/* Academic Year, Branch & Section for Leader */}
+          <fieldset className="form-section" disabled={!emailVerified || isRegistrationClosed}>
             <div className="form-row two-col">
               <div className="form-group">
-                <label htmlFor="branch">
-                  Branch <span className="required">*</span>
-                </label>
+                <label htmlFor="year">Academic Year <span className="required">*</span></label>
+                <div className="select-wrapper">
+                  <select
+                    id="year"
+                    name="year"
+                    className={`form-select ${errors.year ? 'error' : ''}`}
+                    value={formData.year}
+                    onChange={handleChange}
+                  >
+                    {ELIGIBLE_YEARS.map((y) => (
+                      <option key={y} value={y}>{y}</option>
+                    ))}
+                  </select>
+                </div>
+                <span className="field-error">{errors.year ?? ''}</span>
+              </div>
+
+              <div className="form-group">
+                <label htmlFor="branch">Branch <span className="required">*</span></label>
                 <div className="select-wrapper">
                   <select
                     id="branch"
@@ -670,20 +857,18 @@ export default function EventRegistration() {
                     value={formData.branch}
                     onChange={handleChange}
                   >
-                    <option value="">Select branch</option>
-                    {BRANCHES.map((b) => (
-                      <option key={b} value={b}>
-                        {b}
-                      </option>
+                    {ELIGIBLE_BRANCHES.map((b) => (
+                      <option key={b} value={b}>{b}</option>
                     ))}
                   </select>
                 </div>
                 <span className="field-error">{errors.branch ?? ''}</span>
               </div>
+            </div>
+
+            <div className="form-row">
               <div className="form-group">
-                <label htmlFor="section">
-                  Section <span className="required">*</span>
-                </label>
+                <label htmlFor="section">Section <span className="required">*</span></label>
                 <div className="select-wrapper">
                   <select
                     id="section"
@@ -692,11 +877,8 @@ export default function EventRegistration() {
                     value={formData.section}
                     onChange={handleChange}
                   >
-                    <option value="">Select section</option>
                     {SECTIONS.map((s) => (
-                      <option key={s} value={s}>
-                        {s}
-                      </option>
+                      <option key={s} value={s}>{s}</option>
                     ))}
                   </select>
                 </div>
@@ -705,8 +887,8 @@ export default function EventRegistration() {
             </div>
           </fieldset>
 
-          {/* --- Team Setup --- */}
-          <fieldset className="form-section" disabled={!emailVerified}>
+          {/* --- Step 2: Team Setup --- */}
+          <fieldset className="form-section" disabled={!emailVerified || isRegistrationClosed}>
             <div className="section-label">
               <span className="section-icon">👥</span>
               Team Setup
@@ -714,9 +896,7 @@ export default function EventRegistration() {
 
             <div className="form-row two-col">
               <div className="form-group">
-                <label htmlFor="teamName">
-                  Team Name {formData.teamSize > 1 && <span className="required">*</span>}
-                </label>
+                <label htmlFor="teamName">Team Name <span className="required">*</span></label>
                 <input
                   id="teamName"
                   name="teamName"
@@ -728,10 +908,10 @@ export default function EventRegistration() {
                 />
                 <span className="field-error">{errors.teamName ?? ''}</span>
               </div>
+
+              {/* Requirement 3: Team Size options strictly ONLY 3 Members or 4 Members */}
               <div className="form-group">
-                <label htmlFor="teamSize">
-                  Team Size <span className="required">*</span>
-                </label>
+                <label htmlFor="teamSize">Team Size <span className="required">*</span></label>
                 <div className="select-wrapper">
                   <select
                     id="teamSize"
@@ -740,164 +920,129 @@ export default function EventRegistration() {
                     value={formData.teamSize}
                     onChange={handleChange}
                   >
-                    {Array.from(
-                      { length: EVENT_CONFIG.maxTeamSize },
-                      (_, i) => i + 1,
-                    ).map((n) => (
-                      <option key={n} value={n}>
-                        {n} {n === 1 ? '(Solo)' : `Members`}
-                      </option>
-                    ))}
+                    <option value={3}>3 Members</option>
+                    <option value={4}>4 Members</option>
                   </select>
                 </div>
               </div>
             </div>
 
-            {/* Duplicate email warning */}
-            {errors.duplicateEmails && (
+            {errors.duplicateError && (
               <div className="form-row">
                 <div className="form-group">
-                  <span className="field-error" style={{ display: 'block' }}>{errors.duplicateEmails}</span>
+                  <span className="field-error" style={{ display: 'block' }}>{errors.duplicateError}</span>
                 </div>
               </div>
             )}
 
-            {/* Dynamic team member fields */}
+            {/* Dynamic Team Members Fields */}
             {formData.teamMembers.length > 0 && (
               <div className="team-members-section">
                 <div className="team-members-list">
                   {formData.teamMembers.map((member, idx) => (
-                    <div
-                      className="team-member-card"
-                      key={idx}
-                      style={{ animationDelay: `${idx * 0.08}s` }}
-                    >
+                    <div className="team-member-card" key={idx} style={{ animationDelay: `${idx * 0.08}s` }}>
                       <div className="member-header">
                         <span className="member-number">{idx + 2}</span>
                         <span>Team Member {idx + 2}</span>
                       </div>
+
                       <div className="member-fields">
-                        {/* Row 1: Name */}
                         <div className="form-row">
                           <div className="form-group">
-                            <label htmlFor={`member-name-${idx}`}>
-                              Full Name <span className="required">*</span>
-                            </label>
+                            <label htmlFor={`member-name-${idx}`}>Full Name <span className="required">*</span></label>
                             <input
                               id={`member-name-${idx}`}
                               type="text"
-                              className={`form-input ${
-                                errors.teamMembers?.[idx]?.name ? 'error' : ''
-                              }`}
+                              className={`form-input ${errors.teamMembers?.[idx]?.name ? 'error' : ''}`}
                               placeholder={`Member ${idx + 2} full name`}
                               value={member.name}
-                              onChange={(e) =>
-                                handleMemberChange(idx, 'name', e.target.value)
-                              }
+                              onChange={(e) => handleMemberChange(idx, 'name', e.target.value)}
                             />
-                            <span className="field-error">
-                              {errors.teamMembers?.[idx]?.name ?? ''}
-                            </span>
+                            <span className="field-error">{errors.teamMembers?.[idx]?.name ?? ''}</span>
                           </div>
                         </div>
-                        {/* Row 2: Email + Phone */}
+
                         <div className="form-row two-col">
                           <div className="form-group">
-                            <label htmlFor={`member-email-${idx}`}>
-                              Email <span className="required">*</span>
-                            </label>
+                            <label htmlFor={`member-email-${idx}`}>Email <span className="required">*</span></label>
                             <input
                               id={`member-email-${idx}`}
                               type="email"
-                              className={`form-input ${
-                                errors.teamMembers?.[idx]?.email ? 'error' : ''
-                              }`}
+                              className={`form-input ${errors.teamMembers?.[idx]?.email ? 'error' : ''}`}
                               placeholder="member@vishnu.edu.in"
                               value={member.email}
-                              onChange={(e) =>
-                                handleMemberChange(idx, 'email', e.target.value)
-                              }
+                              onChange={(e) => handleMemberChange(idx, 'email', e.target.value)}
                             />
-                            <span className="field-error">
-                              {errors.teamMembers?.[idx]?.email ?? ''}
-                            </span>
+                            <span className="field-error">{errors.teamMembers?.[idx]?.email ?? ''}</span>
                           </div>
+
                           <div className="form-group">
-                            <label htmlFor={`member-phone-${idx}`}>
-                              Phone <span className="required">*</span>
-                            </label>
+                            <label htmlFor={`member-phone-${idx}`}>Phone <span className="required">*</span></label>
                             <input
                               id={`member-phone-${idx}`}
                               type="tel"
-                              className={`form-input ${
-                                errors.teamMembers?.[idx]?.phone ? 'error' : ''
-                              }`}
+                              className={`form-input ${errors.teamMembers?.[idx]?.phone ? 'error' : ''}`}
                               placeholder="10-digit number"
                               value={member.phone}
-                              onChange={(e) =>
-                                handleMemberChange(idx, 'phone', e.target.value)
-                              }
+                              onChange={(e) => handleMemberChange(idx, 'phone', e.target.value)}
+                              maxLength={10}
                             />
-                            <span className="field-error">
-                              {errors.teamMembers?.[idx]?.phone ?? ''}
-                            </span>
+                            <span className="field-error">{errors.teamMembers?.[idx]?.phone ?? ''}</span>
                           </div>
                         </div>
-                        {/* Row 3: Branch + Section */}
+
                         <div className="form-row two-col">
                           <div className="form-group">
-                            <label htmlFor={`member-branch-${idx}`}>
-                              Branch <span className="required">*</span>
-                            </label>
+                            <label htmlFor={`member-year-${idx}`}>Academic Year <span className="required">*</span></label>
+                            <div className="select-wrapper">
+                              <select
+                                id={`member-year-${idx}`}
+                                className={`form-select ${errors.teamMembers?.[idx]?.year ? 'error' : ''}`}
+                                value={member.year}
+                                onChange={(e) => handleMemberChange(idx, 'year', e.target.value)}
+                              >
+                                {ELIGIBLE_YEARS.map((y) => (
+                                  <option key={y} value={y}>{y}</option>
+                                ))}
+                              </select>
+                            </div>
+                            <span className="field-error">{errors.teamMembers?.[idx]?.year ?? ''}</span>
+                          </div>
+
+                          <div className="form-group">
+                            <label htmlFor={`member-branch-${idx}`}>Branch <span className="required">*</span></label>
                             <div className="select-wrapper">
                               <select
                                 id={`member-branch-${idx}`}
-                                className={`form-select ${
-                                  errors.teamMembers?.[idx]?.branch ? 'error' : ''
-                                }`}
+                                className={`form-select ${errors.teamMembers?.[idx]?.branch ? 'error' : ''}`}
                                 value={member.branch}
-                                onChange={(e) =>
-                                  handleMemberChange(idx, 'branch', e.target.value)
-                                }
+                                onChange={(e) => handleMemberChange(idx, 'branch', e.target.value)}
                               >
-                                <option value="">Select branch</option>
-                                {BRANCHES.map((b) => (
-                                  <option key={b} value={b}>
-                                    {b}
-                                  </option>
+                                {ELIGIBLE_BRANCHES.map((b) => (
+                                  <option key={b} value={b}>{b}</option>
                                 ))}
                               </select>
                             </div>
-                            <span className="field-error">
-                              {errors.teamMembers?.[idx]?.branch ?? ''}
-                            </span>
+                            <span className="field-error">{errors.teamMembers?.[idx]?.branch ?? ''}</span>
                           </div>
+                        </div>
+
+                        <div className="form-row">
                           <div className="form-group">
-                            <label htmlFor={`member-section-${idx}`}>
-                              Section <span className="required">*</span>
-                            </label>
+                            <label htmlFor={`member-section-${idx}`}>Section <span className="required">*</span></label>
                             <div className="select-wrapper">
                               <select
                                 id={`member-section-${idx}`}
-                                className={`form-select ${
-                                  errors.teamMembers?.[idx]?.section ? 'error' : ''
-                                }`}
+                                className={`form-select ${errors.teamMembers?.[idx]?.section ? 'error' : ''}`}
                                 value={member.section}
-                                onChange={(e) =>
-                                  handleMemberChange(idx, 'section', e.target.value)
-                                }
+                                onChange={(e) => handleMemberChange(idx, 'section', e.target.value)}
                               >
-                                <option value="">Select section</option>
                                 {SECTIONS.map((s) => (
-                                  <option key={s} value={s}>
-                                    {s}
-                                  </option>
+                                  <option key={s} value={s}>{s}</option>
                                 ))}
                               </select>
                             </div>
-                            <span className="field-error">
-                              {errors.teamMembers?.[idx]?.section ?? ''}
-                            </span>
+                            <span className="field-error">{errors.teamMembers?.[idx]?.section ?? ''}</span>
                           </div>
                         </div>
                       </div>
@@ -908,12 +1053,12 @@ export default function EventRegistration() {
             )}
           </fieldset>
 
-          {/* --- Submit --- */}
+          {/* --- Submit Section --- */}
           <div className="submit-section">
             <button
               type="submit"
               className="submit-btn"
-              disabled={isSubmitting || !emailVerified}
+              disabled={isSubmitting || !emailVerified || isRegistrationClosed}
             >
               {isSubmitting ? (
                 <>
@@ -925,7 +1070,7 @@ export default function EventRegistration() {
               )}
             </button>
             <p className="submit-hint">
-              By registering, you agree to the event rules and code of conduct.
+              Slots are allotted on a strict First Come, First Served (FCFS) basis.
             </p>
           </div>
         </form>
@@ -933,7 +1078,7 @@ export default function EventRegistration() {
 
       {/* --- Footer --- */}
       <footer className="registration-footer">
-        <p>© 2026 CSBS Department · All Rights Reserved</p>
+        <p>© 2026 CSBS Department · Vishnu Institute of Technology</p>
         <p className="registration-footer-query">
           For any queries, mail to{' '}
           <a href="mailto:csbs.vitb@gmail.com">csbs.vitb@gmail.com</a>

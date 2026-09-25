@@ -5,24 +5,29 @@
 // Single script serving:
 //   1. Event Registration  → REGISTER, GET_SLOTS
 //   2. Admin OTP Auth      → SEND_OTP, VERIFY_OTP
-//   3. Email Service        → Single sender (24pa1a5721@vishnu.edu.in)
+//   3. Email Service        → Single sender (24pa1a5723@vishnu.edu.in)
 //
-// ⚠️  DEPLOY THIS SCRIPT FROM the 24pa1a5721@vishnu.edu.in Google account.
+// ⚠️  DEPLOY THIS SCRIPT FROM the 24pa1a5723@vishnu.edu.in Google account.
 // ============================================================================
 
 // ========================== CONFIGURATION ==================================
 
 var CONFIG = {
   // ---------- Firebase Firestore ----------
-  // ⚠️ REPLACE these with your actual Firebase credentials
-  // See CREDENTIALS_GUIDE.txt for how to get these values
-  FIREBASE_PROJECT_ID: "YOUR_FIREBASE_PROJECT_ID",
-  FIREBASE_API_KEY: "YOUR_FIREBASE_API_KEY",
-  FIRESTORE_BASE_URL: "https://firestore.googleapis.com/v1/projects/YOUR_FIREBASE_PROJECT_ID/databases/(default)/documents",
+  FIREBASE_PROJECT_ID: PropertiesService.getScriptProperties().getProperty("FIREBASE_PROJECT_ID") || "csbs-events-2",
+  FIREBASE_API_KEY: PropertiesService.getScriptProperties().getProperty("FIREBASE_API_KEY") || "AIzaSyDKeXEOVYw395TgVHmlJcc7BrrUEI9eeEs",
+  FIRESTORE_BASE_URL: "https://firestore.googleapis.com/v1/projects/" + (PropertiesService.getScriptProperties().getProperty("FIREBASE_PROJECT_ID") || "csbs-events-2") + "/databases/(default)/documents",
+
+  // ---------- Admin Whitelist (Fallback) ----------
+  ADMIN_EMAILS: [
+    { email: "24pa1a5723@vishnu.edu.in", name: "CSBS Admin", role: "admin" },
+    { email: "24pa1a5716@vishnu.edu.in", name: "CSBS Admin", role: "admin" },
+    { email: "24pa1a5721@vishnu.edu.in", name: "System Admin", role: "admin" },
+    { email: "csbs.vitb@gmail.com", name: "CSBS Tech Fest", role: "admin" }
+  ],
 
   // ---------- Google Spreadsheet (Registration) ----------
-  // ⚠️ REPLACE with your actual Spreadsheet ID
-  SPREADSHEET_ID: "YOUR_GOOGLE_SPREADSHEET_ID",
+  SPREADSHEET_ID: "1-SiRyWfFxQATg6mqPzzjuhlFlln9oyAxTCe5ITc52p8",
   SHEET_NAME: "Registrations",
   MAX_TEAM_SIZE: 5,
 
@@ -38,14 +43,14 @@ var CONFIG = {
 
   // ---------- Email ----------
   // All emails are sent from this single account (must be the deploying account)
-  EMAIL_SENDER_EMAIL: "24pa1a5721@vishnu.edu.in",
+  EMAIL_SENDER_EMAIL: "24pa1a5723@vishnu.edu.in",
   EMAIL_SENDER_NAME: "CSBS Admin Portal",
   EMAIL_SUBJECT: "Your CSBS Admin Access Code",
 
   // ---------- Registration Email ----------
   REG_EMAIL_SENDER_NAME: "CSBS Tech Fest 2026",
-  REG_EMAIL_SUBJECT: "Registration Confirmed — CSBS Tech Fest 2026",
-  EVENT_NAME: "STRAT-A-THON 1.0",
+  REG_EMAIL_SUBJECT: "Registration Confirmed — SharkZ 2026",
+  EVENT_NAME: "SharkZ",
 
   // ---------- Events Sheet ----------
   EVENTS_SHEET_NAME: "Events",
@@ -53,7 +58,7 @@ var CONFIG = {
   // ==========================================================================
   // SINGLE SENDER — All emails sent from the deploying Google account
   // ==========================================================================
-  // IMPORTANT: Deploy this Apps Script from the 24pa1a5721@vishnu.edu.in
+  // IMPORTANT: Deploy this Apps Script from the 24pa1a5723@vishnu.edu.in
   // Google account. All OTP codes, registration confirmations, and QR emails
   // will be sent from that account via MailApp.sendEmail().
   // ==========================================================================
@@ -65,7 +70,7 @@ var CONFIG = {
   GMAIL_API_CLIENT_SECRET: "",
 
   SENDER_ACCOUNTS: [
-    { id: 1, email: "24pa1a5721@vishnu.edu.in", name: "CSBS Tech Fest 2026", useDirectGmail: true }
+    { id: 1, email: "24pa1a5723@vishnu.edu.in", name: "CSBS Tech Fest 2026", useDirectGmail: true }
   ]
 };
 
@@ -79,14 +84,18 @@ var REG_HEADERS = [
   "Member 4 Name", "Member 4 Email", "Member 4 Phone", "Member 4 Branch", "Member 4 Section",
   "Member 5 Name", "Member 5 Email", "Member 5 Phone", "Member 5 Branch", "Member 5 Section",
   "Verified",
+  "Attendance",
   "QR Code"
 ];
 
 // Index of the "Verified" column (1-based for Sheets API)
 var VERIFIED_COL = REG_HEADERS.indexOf("Verified") + 1; // 32
 
+// Index of the "Attendance" column (1-based for Sheets API)
+var ATTENDANCE_COL = REG_HEADERS.indexOf("Attendance") + 1; // 33
+
 // Index of the "QR Code" column (1-based for Sheets API)
-var QR_CODE_COL = REG_HEADERS.indexOf("QR Code") + 1; // 33
+var QR_CODE_COL = REG_HEADERS.indexOf("QR Code") + 1; // 34
 
 // Events sheet headers
 var EVENT_HEADERS = [
@@ -138,9 +147,9 @@ function doPost(e) {
       case "REGISTER":
         return handleRegister_(body);
       case "GET_SLOTS":
-        return handleGetSlots_();
+        return handleGetSlots_(body);
       case "GET_REGISTRATIONS":
-        return handleGetRegistrations_();
+        return handleGetRegistrations_(body);
 
       // --- Registration Status (Admin) ---
       case "SET_REGISTRATION_STATUS":
@@ -169,6 +178,8 @@ function doPost(e) {
         return handleSendQREmails_(body);
       case "SEND_QR_EMAIL_SINGLE":
         return handleSendQREmailSingle_(body);
+      case "RESET_QR_STATUS":
+        return handleResetQRStatus_(body);
 
       // --- Admin OTP Auth ---
       case "SEND_OTP":
@@ -258,50 +269,457 @@ function handleGetRegistrationStatus_() {
  *   - success + alreadyVerified: true if ticket was already verified
  *   - error if ticket not found
  */
+/**
+ * Resolves or auto-creates the dedicated Google Spreadsheet for an event.
+ */
+function getSpreadsheetForEvent_(body) {
+  var props = PropertiesService.getScriptProperties();
+
+  // 1. Direct spreadsheet ID passed in request body
+  var directSheetId = (body && body.spreadsheetId) ? body.spreadsheetId.toString().trim() : "";
+  if (directSheetId && directSheetId !== "YOUR_GOOGLE_SPREADSHEET_ID") {
+    try {
+      return SpreadsheetApp.openById(directSheetId);
+    } catch (e) {
+      Logger.log("Failed to open direct spreadsheetId: " + directSheetId + " — " + e.toString());
+    }
+  }
+
+  // 2. Event ID passed in request body
+  var eventId = (body && body.eventId) ? body.eventId.toString().trim() : "";
+  if (eventId) {
+    var storedSheetId = props.getProperty("sheet_" + eventId);
+    if (storedSheetId && storedSheetId !== "YOUR_GOOGLE_SPREADSHEET_ID") {
+      try {
+        return SpreadsheetApp.openById(storedSheetId);
+      } catch (e) {
+        Logger.log("Failed to open stored sheet for event " + eventId + " — " + e.toString());
+      }
+    }
+    // Auto-create a new Google Spreadsheet for this event if not found
+    var eventName = (body && body.eventName) ? body.eventName.toString().trim() : ("Event " + eventId);
+    var createdId = createEventSpreadsheet_(eventName, eventId);
+    if (createdId) {
+      try {
+        return SpreadsheetApp.openById(createdId);
+      } catch (e) {}
+    }
+  }
+
+  // 3. Fallback to default SPREADSHEET_ID (from CONFIG or Script Properties)
+  var defaultSheetId = CONFIG.SPREADSHEET_ID || props.getProperty("SPREADSHEET_ID");
+  if (defaultSheetId && defaultSheetId !== "YOUR_GOOGLE_SPREADSHEET_ID") {
+    try {
+      return SpreadsheetApp.openById(defaultSheetId);
+    } catch (e) {}
+  }
+
+  // 4. Fallback to active spreadsheet
+  try {
+    return SpreadsheetApp.getActiveSpreadsheet();
+  } catch (e) {
+    throw new Error("No Google Spreadsheet found or configured for event.");
+  }
+}
+
+/**
+ * Robust helper to find the target tab inside the spreadsheet:
+ * 1. Checks body.sheetName
+ * 2. Checks body.eventName (e.g. "SharkZ")
+ * 3. Checks CONFIG.SHEET_NAME ("Registrations")
+ * 4. Fallback to first available sheet in workbook
+ */
+function getActiveRegistrationSheet_(ss, body) {
+  if (!ss) return null;
+  if (body && body.sheetName) {
+    var sCustom = ss.getSheetByName(body.sheetName.toString().trim());
+    if (sCustom) return sCustom;
+  }
+  if (body && body.eventName) {
+    var sEvent = ss.getSheetByName(body.eventName.toString().trim());
+    if (sEvent) return sEvent;
+  }
+  var sDefault = ss.getSheetByName(CONFIG.SHEET_NAME);
+  if (sDefault) return sDefault;
+
+  var sheets = ss.getSheets();
+  if (sheets && sheets.length > 0) return sheets[0];
+
+  return null;
+}
+
+/**
+ * Creates a brand-new Google Spreadsheet for a newly published event.
+ */
+function createEventSpreadsheet_(eventName, eventId) {
+  try {
+    var title = (eventName || "CSBS Event") + " - Registrations";
+    var ss = SpreadsheetApp.create(title);
+    var sheet = ss.getActiveSheet();
+    sheet.setName(CONFIG.SHEET_NAME);
+
+    sheet.appendRow(REG_HEADERS);
+    var headerRange = sheet.getRange(1, 1, 1, REG_HEADERS.length);
+    headerRange.setFontWeight("bold");
+    headerRange.setFontSize(10);
+    headerRange.setBackground("#2e3190");
+    headerRange.setFontColor("#ffffff");
+    headerRange.setHorizontalAlignment("center");
+    headerRange.setVerticalAlignment("middle");
+    headerRange.setWrap(true);
+    sheet.setFrozenRows(1);
+
+    var spreadsheetId = ss.getId();
+
+    if (eventId) {
+      PropertiesService.getScriptProperties().setProperty("sheet_" + eventId, spreadsheetId);
+    }
+
+    Logger.log("✅ Created new Google Spreadsheet: '" + title + "' (ID: " + spreadsheetId + ")");
+    return spreadsheetId;
+  } catch (err) {
+    Logger.log("❌ Failed to create spreadsheet for event " + eventName + ": " + err.toString());
+    return "";
+  }
+}
+
+// ============================================================================
+//            DYNAMIC COLUMN MAPPING & SYSTEM COLUMN MANAGEMENT
+// ============================================================================
+
+/**
+ * Normalizes an email or student roll number into a full @vishnu.edu.in address.
+ * E.g., "25pa1a5741" -> "25pa1a5741@vishnu.edu.in"
+ */
+function normalizeVishnuEmail_(val) {
+  if (!val) return "";
+  var s = val.toString().trim().toLowerCase();
+  if (!s) return "";
+  if (s.indexOf("@") !== -1) {
+    return s;
+  }
+  return s + "@vishnu.edu.in";
+}
+
+/**
+ * Intelligently maps column indices (0-based) based on sheet headers.
+ * Works seamlessly with Google Forms responses as well as standard app registrations.
+ */
+function getRegistrationColumnMap_(sheet) {
+  var lastCol = sheet.getLastColumn();
+  if (lastCol < 1) return null;
+
+  var headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  var map = {
+    timestamp: -1,
+    teamSize: -1,
+    teamName: -1,
+    leaderName: -1,
+    leaderEmail: -1,
+    leaderPhone: -1,
+    leaderBranch: -1,
+    leaderSection: -1,
+    members: [], // array of { name: col, email: col, phone: col, branch: col, section: col }
+    registrationId: -1,
+    ticketNumber: -1,
+    verified: -1,
+    attendance: -1,
+    qrCode: -1,
+    totalCols: lastCol,
+    rawHeaders: headers
+  };
+
+  // Find standard & custom columns
+  for (var c = 0; c < headers.length; c++) {
+    var h = (headers[c] || "").toString().trim();
+    var lower = h.toLowerCase().replace(/[\._\s\-]+/g, " ");
+
+    if (map.timestamp === -1 && /timestamp|time/i.test(lower)) {
+      map.timestamp = c;
+    } else if (map.teamSize === -1 && /team size|total members|size/i.test(lower)) {
+      map.teamSize = c;
+    } else if (map.teamName === -1 && /team name|startup name|project name|idea name/i.test(lower)) {
+      map.teamName = c;
+    } else if (map.registrationId === -1 && /registration id|reg id/i.test(lower)) {
+      map.registrationId = c;
+    } else if (map.ticketNumber === -1 && /ticket (?:number|no|id)|ticket/i.test(lower)) {
+      map.ticketNumber = c;
+    } else if (map.verified === -1 && /^verified$|is verified/i.test(lower)) {
+      map.verified = c;
+    } else if (map.attendance === -1 && /^attendance$/i.test(lower)) {
+      map.attendance = c;
+    } else if (map.qrCode === -1 && /qr code|qr url|qr/i.test(lower)) {
+      map.qrCode = c;
+    }
+    // Leader match
+    else if (map.leaderName === -1 && /team lead(?:er)? name|lead(?:er)? name|lead name/i.test(lower)) {
+      map.leaderName = c;
+    } else if (map.leaderPhone === -1 && /team lead(?:er)? mobile|team lead(?:er)? phone|lead(?:er)? mobile|lead(?:er)? phone/i.test(lower)) {
+      map.leaderPhone = c;
+    } else if (map.leaderEmail === -1 && /team lead(?:er)? reg|team lead(?:er)? email|team lead(?:er)? roll|lead(?:er)? reg|lead(?:er)? email/i.test(lower)) {
+      map.leaderEmail = c;
+    } else if (map.leaderBranch === -1 && /team lead(?:er)? branch|lead(?:er)? branch/i.test(lower)) {
+      map.leaderBranch = c;
+    } else if (map.leaderSection === -1 && /team lead(?:er)? section|lead(?:er)? section/i.test(lower)) {
+      map.leaderSection = c;
+    }
+  }
+
+  // Fallback for Leader if standard REG_HEADERS format
+  if (map.leaderName === -1 && headers.length > 5 && /Leader Name/i.test(headers[5])) {
+    map.leaderName = 5;
+    map.leaderEmail = 6;
+    map.leaderPhone = 7;
+    map.leaderBranch = 8;
+    map.leaderSection = 9;
+    map.teamSize = 10;
+  }
+
+  // Fallback if Leader Name not found yet
+  if (map.leaderName === -1) {
+    for (var c = 0; c < headers.length; c++) {
+      var h = (headers[c] || "").toString().trim().toLowerCase();
+      if (/name/i.test(h) && !/member/i.test(h) && !/team/i.test(h)) {
+        map.leaderName = c;
+        break;
+      }
+    }
+  }
+
+  // Detect Members (Member 2, Member 3, Member 4, Member 5)
+  for (var mNum = 2; mNum <= 5; mNum++) {
+    var mSlot = { name: -1, email: -1, phone: -1, branch: -1, section: -1 };
+    var numPattern = new RegExp("member\\s*" + mNum + "\\b|member" + mNum + "\\b", "i");
+
+    for (var c = 0; c < headers.length; c++) {
+      var h = (headers[c] || "").toString().trim().toLowerCase().replace(/[\._\s\-]+/g, " ");
+      if (numPattern.test(h)) {
+        if (/name/i.test(h)) {
+          mSlot.name = c;
+        } else if (/reg|roll|email|id/i.test(h)) {
+          mSlot.email = c;
+        } else if (/mobile|phone|contact/i.test(h)) {
+          mSlot.phone = c;
+        } else if (/branch/i.test(h)) {
+          mSlot.branch = c;
+        } else if (/section/i.test(h)) {
+          mSlot.section = c;
+        }
+      }
+    }
+
+    // If standard REG_HEADERS position:
+    if (mSlot.name === -1 && headers.length > 11) {
+      var base = 11 + (mNum - 2) * 5;
+      if (base < headers.length && /Member/i.test(headers[base])) {
+        mSlot.name = base;
+        mSlot.email = base + 1;
+        mSlot.phone = base + 2;
+        mSlot.branch = base + 3;
+        mSlot.section = base + 4;
+      }
+    }
+
+    if (mSlot.name !== -1 || mSlot.email !== -1) {
+      map.members.push(mSlot);
+    }
+  }
+
+  return map;
+}
+
+/**
+ * Ensures system columns (Registration ID, Ticket Number, Verified, Attendance, QR Code)
+ * exist in the sheet. If absent, appends them to the header.
+ * Also auto-generates IDs, Ticket numbers, and QR codes for existing rows (e.g. Google Form rows).
+ */
+function ensureSystemColumns_(sheet) {
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  if (lastCol < 1) return null;
+
+  var map = getRegistrationColumnMap_(sheet);
+
+  var required = [
+    { key: "registrationId", name: "Registration ID" },
+    { key: "ticketNumber",   name: "Ticket Number" },
+    { key: "verified",       name: "Verified" },
+    { key: "attendance",     name: "Attendance" },
+    { key: "qrCode",         name: "QR Code" }
+  ];
+
+  for (var r = 0; r < required.length; r++) {
+    var req = required[r];
+    if (map[req.key] === -1) {
+      lastCol++;
+      sheet.getRange(1, lastCol).setValue(req.name).setFontWeight("bold");
+    }
+  }
+
+  // Refresh column map after adding columns
+  map = getRegistrationColumnMap_(sheet);
+
+  if (lastRow > 1) {
+    var data = sheet.getRange(2, 1, lastRow - 1, sheet.getLastColumn()).getValues();
+
+    for (var i = 0; i < data.length; i++) {
+      var rowIndex = i + 2;
+      var row = data[i];
+
+      // Registration ID
+      var regId = (map.registrationId !== -1 ? (row[map.registrationId] || "") : "").toString().trim();
+      if (!regId) {
+        regId = "CSBS-" + (1790360000000 + (i * 731));
+        sheet.getRange(rowIndex, map.registrationId + 1).setValue(regId);
+      }
+
+      // Ticket Number
+      var tkt = (map.ticketNumber !== -1 ? (row[map.ticketNumber] || "") : "").toString().trim();
+      if (!tkt || tkt.indexOf("TKT-") !== 0) {
+        var leadReg = (map.leaderEmail !== -1 ? (row[map.leaderEmail] || "") : "").toString().replace(/@.*/, "").replace(/\W/g, "").toUpperCase();
+        tkt = "TKT-" + (leadReg || (100 + i)) + "-SHK";
+        sheet.getRange(rowIndex, map.ticketNumber + 1).setValue(tkt);
+      }
+
+      // Verified
+      var ver = (map.verified !== -1 ? (row[map.verified] || "") : "").toString().trim();
+      if (!ver) {
+        sheet.getRange(rowIndex, map.verified + 1).setValue("FALSE");
+      }
+
+      // Attendance
+      var att = (map.attendance !== -1 ? (row[map.attendance] || "") : "").toString().trim();
+      if (!att) {
+        sheet.getRange(rowIndex, map.attendance + 1).setValue("No");
+      }
+
+      // Note: QR Code column is intentionally left empty until the admin clicks "Send QR Email".
+      // This ensures status shows as "QR Pending" until emails are actually sent.
+    }
+  }
+
+  return map;
+}
+
+/**
+ * Collect all unique team members (name + email + phone) from any row using colMap.
+ */
+function collectTeamMembersFromRow_(row, colMap) {
+  var members = [];
+  var seen = {};
+
+  // Leader
+  if (colMap.leaderName !== -1 || colMap.leaderEmail !== -1) {
+    var lName = (colMap.leaderName !== -1 ? (row[colMap.leaderName] || "") : "").toString().trim();
+    var lRawEmail = (colMap.leaderEmail !== -1 ? (row[colMap.leaderEmail] || "") : "").toString().trim();
+    var lEmail = normalizeVishnuEmail_(lRawEmail);
+    var lPhone = (colMap.leaderPhone !== -1 ? (row[colMap.leaderPhone] || "") : "").toString().trim();
+    var lBranch = (colMap.leaderBranch !== -1 ? (row[colMap.leaderBranch] || "") : "").toString().trim();
+    var lSection = (colMap.leaderSection !== -1 ? (row[colMap.leaderSection] || "") : "").toString().trim();
+
+    if (lName || lEmail) {
+      if (lEmail) seen[lEmail.toLowerCase()] = true;
+      members.push({
+        name: lName || "Team Leader",
+        email: lEmail,
+        phone: lPhone,
+        branch: lBranch,
+        section: lSection,
+        isLeader: true
+      });
+    }
+  }
+
+  // Additional Members
+  if (colMap.members && colMap.members.length > 0) {
+    for (var m = 0; m < colMap.members.length; m++) {
+      var slot = colMap.members[m];
+      var mName = (slot.name !== -1 ? (row[slot.name] || "") : "").toString().trim();
+      var mRawEmail = (slot.email !== -1 ? (row[slot.email] || "") : "").toString().trim();
+      var mEmail = normalizeVishnuEmail_(mRawEmail);
+      var mPhone = (slot.phone !== -1 ? (row[slot.phone] || "") : "").toString().trim();
+      var mBranch = (slot.branch !== -1 ? (row[slot.branch] || "") : "").toString().trim();
+      var mSection = (slot.section !== -1 ? (row[slot.section] || "") : "").toString().trim();
+
+      if (mName || mEmail) {
+        if (mEmail && !seen[mEmail.toLowerCase()]) {
+          seen[mEmail.toLowerCase()] = true;
+          members.push({
+            name: mName || ("Member " + (m + 2)),
+            email: mEmail,
+            phone: mPhone,
+            branch: mBranch,
+            section: mSection,
+            isLeader: false
+          });
+        }
+      }
+    }
+  }
+
+  return members;
+}
+
+// Backward compatibility helper
+function ensureQRCodeColumnHeader_(sheet) {
+  return ensureSystemColumns_(sheet);
+}
+
+// ============================================================================
+//                   TICKET VERIFICATION SERVICE (ADMIN QR)
+// ============================================================================
+
+/**
+ * VERIFY_TICKET — Scan a ticket (by ticketNumber) and mark as verified.
+ * Body: { action: "VERIFY_TICKET", ticketNumber: "TKT-...", eventId, spreadsheetId }
+ */
 function handleVerifyTicket_(body) {
   var ticketNumber = (body.ticketNumber || "").toString().trim();
   if (!ticketNumber) {
     return buildResponse("error", "Ticket number is required.", null);
   }
 
-  var ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
-  var sheet = ss.getSheetByName(CONFIG.SHEET_NAME);
+  var ss = getSpreadsheetForEvent_(body);
+  var sheet = getActiveRegistrationSheet_(ss, body);
   if (!sheet || sheet.getLastRow() <= 1) {
     return buildResponse("error", "No registrations found.", null);
   }
 
+  var colMap = ensureSystemColumns_(sheet);
   var lastRow = sheet.getLastRow();
-  var numCols = Math.max(VERIFIED_COL, sheet.getLastColumn());
-  var data = sheet.getRange(2, 1, lastRow - 1, numCols).getValues();
+  var data = sheet.getRange(2, 1, lastRow - 1, sheet.getLastColumn()).getValues();
 
   for (var i = 0; i < data.length; i++) {
-    var rowTicket = (data[i][3] || "").toString().trim(); // Column D = Ticket Number
+    var row = data[i];
+    var rowTicket = (colMap.ticketNumber !== -1 ? (row[colMap.ticketNumber] || "") : "").toString().trim();
     if (rowTicket === ticketNumber) {
-      var rowIndex = i + 2; // +2: 1 for header, 1 for 0-index
-      var currentVerified = (data[i][VERIFIED_COL - 1] || "").toString().toUpperCase();
+      var rowIndex = i + 2;
+      var currentVerified = (colMap.verified !== -1 ? (row[colMap.verified] || "") : "").toString().toUpperCase();
 
       if (currentVerified === "TRUE") {
-        // Already verified — return info but don't re-verify
         return buildResponse("success", "Ticket already verified.", {
           alreadyVerified: true,
           ticketNumber: rowTicket,
-          registrationId: (data[i][2] || "").toString(),
-          teamName: (data[i][4] || "").toString(),
-          leaderName: (data[i][5] || "").toString(),
-          isVerified: true
+          registrationId: (colMap.registrationId !== -1 ? row[colMap.registrationId] : "").toString(),
+          teamName: (colMap.teamName !== -1 ? row[colMap.teamName] : "").toString(),
+          leaderName: (colMap.leaderName !== -1 ? row[colMap.leaderName] : "").toString(),
+          isVerified: true,
+          attendance: "Yes"
         });
       }
 
-      // Mark as verified
-      sheet.getRange(rowIndex, VERIFIED_COL).setValue("TRUE");
+      // Mark as verified and Attendance = Yes
+      if (colMap.verified !== -1) sheet.getRange(rowIndex, colMap.verified + 1).setValue("TRUE");
+      if (colMap.attendance !== -1) sheet.getRange(rowIndex, colMap.attendance + 1).setValue("Yes");
 
       return buildResponse("success", "Ticket verified successfully!", {
         alreadyVerified: false,
         ticketNumber: rowTicket,
-        registrationId: (data[i][2] || "").toString(),
-        teamName: (data[i][4] || "").toString(),
-        leaderName: (data[i][5] || "").toString(),
-        isVerified: true
+        registrationId: (colMap.registrationId !== -1 ? row[colMap.registrationId] : "").toString(),
+        teamName: (colMap.teamName !== -1 ? row[colMap.teamName] : "").toString(),
+        leaderName: (colMap.leaderName !== -1 ? row[colMap.leaderName] : "").toString(),
+        isVerified: true,
+        attendance: "Yes"
       });
     }
   }
@@ -324,27 +742,29 @@ function handleSetVerification_(body) {
     return buildResponse("error", "'verified' field (boolean) is required.", null);
   }
 
-  var ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
-  var sheet = ss.getSheetByName(CONFIG.SHEET_NAME);
+  var ss = getSpreadsheetForEvent_(body);
+  var sheet = getActiveRegistrationSheet_(ss, body);
   if (!sheet || sheet.getLastRow() <= 1) {
     return buildResponse("error", "No registrations found.", null);
   }
 
+  var colMap = ensureSystemColumns_(sheet);
   var lastRow = sheet.getLastRow();
-  var numCols = Math.max(VERIFIED_COL, sheet.getLastColumn());
-  var data = sheet.getRange(2, 1, lastRow - 1, numCols).getValues();
+  var data = sheet.getRange(2, 1, lastRow - 1, sheet.getLastColumn()).getValues();
 
   for (var i = 0; i < data.length; i++) {
-    var rowTicket = (data[i][3] || "").toString().trim();
+    var row = data[i];
+    var rowTicket = (colMap.ticketNumber !== -1 ? (row[colMap.ticketNumber] || "") : "").toString().trim();
     if (rowTicket === ticketNumber) {
       var rowIndex = i + 2;
-      sheet.getRange(rowIndex, VERIFIED_COL).setValue(verified ? "TRUE" : "FALSE");
+      if (colMap.verified !== -1) sheet.getRange(rowIndex, colMap.verified + 1).setValue(verified ? "TRUE" : "FALSE");
+      if (colMap.attendance !== -1) sheet.getRange(rowIndex, colMap.attendance + 1).setValue(verified ? "Yes" : "No");
 
-      return buildResponse("success", verified ? "Marked as verified." : "Marked as unverified.", {
+      return buildResponse("success", verified ? "Marked as verified & attendance recorded." : "Marked as unverified & attendance removed.", {
         ticketNumber: rowTicket,
-        registrationId: (data[i][2] || "").toString(),
-        teamName: (data[i][4] || "").toString(),
-        isVerified: verified
+        registrationId: (colMap.registrationId !== -1 ? row[colMap.registrationId] : "").toString(),
+        isVerified: verified,
+        attendance: verified ? "Yes" : "No"
       });
     }
   }
@@ -355,19 +775,9 @@ function handleSetVerification_(body) {
 // ============================================================================
 //                    QR CODE EMAIL SERVICE
 // ============================================================================
-// Generates QR codes for ticket numbers and emails them to all team members.
-// Each registration gets ONE QR code (for the shared ticket). Any team member
-// can present it at check-in — the admin scanner verifies it only once.
-//
-// QR API: https://api.qrserver.com/v1/create-qr-code/
-// ============================================================================
 
 /**
  * Generate a QR code image URL for a given ticket number.
- * Uses the free goQR.me API — no key needed, high reliability.
- *
- * @param {string} ticketNumber  e.g. "TKT-1234567890-ABC"
- * @returns {string} URL of the QR code PNG image (300×300)
  */
 function generateQRCodeUrl_(ticketNumber) {
   var encoded = encodeURIComponent(ticketNumber);
@@ -377,19 +787,11 @@ function generateQRCodeUrl_(ticketNumber) {
 /**
  * SEND_QR_EMAILS — Loops through ALL registrations, generates QR code URLs,
  * sends QR emails to every team member, and writes the QR URL to the sheet.
- *
- * Idempotent: skips rows that already have a value in the "QR Code" column.
- *
- * Body (optional):
- *   { action: "SEND_QR_EMAILS" }
- *   { action: "SEND_QR_EMAILS", forceResend: true }  ← resend to ALL, even if already sent
- *
- * Can also be run directly from the Apps Script editor via sendQRCodeEmailsToAll_().
  */
 function handleSendQREmails_(body) {
   var forceResend = (body && body.forceResend === true);
   try {
-    var result = sendQRCodeEmailsToAll_(forceResend);
+    var result = sendQRCodeEmailsToAll_(forceResend, body);
     return buildResponse("success", result.message, result);
   } catch (err) {
     Logger.log("SEND_QR_EMAILS error: " + err.toString());
@@ -398,91 +800,108 @@ function handleSendQREmails_(body) {
 }
 
 /**
- * SEND_QR_EMAIL_SINGLE — Send QR code email to a single team by ticketNumber.
- *
- * Body: { action: "SEND_QR_EMAIL_SINGLE", ticketNumber: "TKT-...", forceResend?: boolean }
+ * SEND_QR_EMAIL_SINGLE — Send QR code email to a single team or specific team member.
+ * Body: { action: "SEND_QR_EMAIL_SINGLE", ticketNumber: "TKT-...", targetEmail?: string, forceResend?: boolean }
  */
 function handleSendQREmailSingle_(body) {
   var ticketNumber = (body && body.ticketNumber || "").toString().trim();
   if (!ticketNumber) {
     return buildResponse("error", "ticketNumber is required.", null);
   }
-  var forceResend = (body && body.forceResend === true);
+  var targetEmail = (body && body.targetEmail || "").toString().trim().toLowerCase();
+  var forceResend = (body && body.forceResend !== false); // Default to true on manual triggers
 
   try {
-    var ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
-    var sheet = ss.getSheetByName(CONFIG.SHEET_NAME);
+    var ss = getSpreadsheetForEvent_(body);
+    var sheet = getActiveRegistrationSheet_(ss, body);
     if (!sheet || sheet.getLastRow() <= 1) {
       return buildResponse("error", "No registrations found.", null);
     }
 
-    ensureQRCodeColumnHeader_(sheet);
-
+    var colMap = ensureSystemColumns_(sheet);
     var lastRow = sheet.getLastRow();
-    var numCols = Math.max(QR_CODE_COL, sheet.getLastColumn());
-    var data = sheet.getRange(2, 1, lastRow - 1, numCols).getValues();
+    var data = sheet.getRange(2, 1, lastRow - 1, sheet.getLastColumn()).getValues();
 
     for (var i = 0; i < data.length; i++) {
       var row = data[i];
-      var rowTicket = (row[3] || "").toString().trim();
+      var rowTicket = (colMap.ticketNumber !== -1 ? (row[colMap.ticketNumber] || "") : "").toString().trim();
 
       if (rowTicket !== ticketNumber) continue;
 
       var rowIndex = i + 2;
-      var existingQR = (row[QR_CODE_COL - 1] || "").toString().trim();
+      var existingQR = (colMap.qrCode !== -1 ? (row[colMap.qrCode] || "") : "").toString().trim();
 
-      // If already sent and not forceResend, skip
-      if (existingQR && !forceResend) {
-        return buildResponse("success", "QR email was already sent for this team. Use forceResend to resend.", {
-          ticketNumber: ticketNumber,
-          alreadySent: true
-        });
-      }
-
-      var teamName   = (row[4] || "").toString().trim();
-      var leaderName = (row[5] || "").toString().trim();
-      var teamSize   = parseInt(row[10]) || 1;
-      var regId      = (row[2] || "").toString().trim();
+      var leaderName = (colMap.leaderName !== -1 ? (row[colMap.leaderName] || "") : "").toString().trim();
+      var teamName   = (colMap.teamName !== -1 ? (row[colMap.teamName] || "") : "").toString().trim() || (leaderName ? (leaderName + "'s Team") : ("Team " + (i + 1)));
+      var teamSize   = (colMap.teamSize !== -1 ? parseInt(row[colMap.teamSize]) : 0) || 1;
+      var regId      = (colMap.registrationId !== -1 ? (row[colMap.registrationId] || "") : "").toString().trim();
 
       var qrUrl = generateQRCodeUrl_(ticketNumber);
-      var members = collectTeamMembers_(row);
+      var allMembers = collectTeamMembersFromRow_(row, colMap);
 
-      if (members.length === 0) {
+      if (allMembers.length === 0) {
         return buildResponse("error", "No valid emails found for this team.", null);
       }
 
+      // Filter to target member if specified
+      var recipients = allMembers;
+      if (targetEmail) {
+        recipients = allMembers.filter(function(m) {
+          return m.email.toLowerCase() === targetEmail || m.email.toLowerCase().indexOf(targetEmail) !== -1;
+        });
+        if (recipients.length === 0) {
+          recipients = [{ name: leaderName || "Team Member", email: targetEmail }];
+        }
+      }
+
       var sentCount = 0;
-      for (var m = 0; m < members.length; m++) {
-        var member = members[m];
+      var lastErr = "";
+      for (var m = 0; m < recipients.length; m++) {
+        var member = recipients[m];
+        if (!member.email) continue;
         var emailData = {
           ticketNumber: ticketNumber,
           registrationId: regId,
           teamName: teamName,
           leaderName: leaderName,
           recipientName: member.name,
-          teamSize: teamSize,
+          teamSize: Math.max(teamSize, allMembers.length),
           qrUrl: qrUrl,
-          eventName: CONFIG.EVENT_NAME
+          eventName: (body && body.eventName) ? body.eventName.toString().trim() : CONFIG.EVENT_NAME
         };
 
         try {
           sendQRTicketEmail_(member.email, emailData);
           sentCount++;
-          Logger.log("Single QR email sent to " + member.name + " <" + member.email + ">");
+          Logger.log("QR email sent to " + member.name + " <" + member.email + ">");
         } catch (emailErr) {
-          Logger.log("Single QR email FAILED for " + member.email + ": " + emailErr.toString());
+          lastErr = emailErr.toString();
+          Logger.log("QR email FAILED for " + member.email + ": " + lastErr);
         }
 
-        if (m < members.length - 1) Utilities.sleep(300);
+        if (m < recipients.length - 1) Utilities.sleep(300);
       }
 
       // Write QR URL to the sheet
-      sheet.getRange(rowIndex, QR_CODE_COL).setValue(qrUrl);
+      if (colMap.qrCode !== -1) {
+        sheet.getRange(rowIndex, colMap.qrCode + 1).setValue(qrUrl);
+      }
 
-      return buildResponse("success",
-        "QR email sent to " + sentCount + " of " + members.length + " member(s) in team \"" + teamName + "\".",
-        { ticketNumber: ticketNumber, teamName: teamName, sent: sentCount, total: members.length }
-      );
+      if (sentCount === 0 && lastErr) {
+        return buildResponse("error", "Failed to send email: " + lastErr, null);
+      }
+
+      var successMsg = targetEmail
+        ? "QR email sent to " + recipients[0].name + " (" + recipients[0].email + ")."
+        : "QR email sent to " + sentCount + " of " + allMembers.length + " member(s) in " + teamName + ".";
+
+      return buildResponse("success", successMsg, {
+        ticketNumber: ticketNumber,
+        teamName: teamName,
+        sent: sentCount,
+        total: allMembers.length,
+        targetEmail: targetEmail || null
+      });
     }
 
     return buildResponse("error", "Ticket not found: " + ticketNumber, null);
@@ -493,27 +912,40 @@ function handleSendQREmailSingle_(body) {
 }
 
 /**
- * Core QR email batch function.
- * Reads the Registrations sheet, finds rows without a QR code URL,
- * generates the QR, emails ALL team members, and writes the URL back.
- *
- * @param {boolean} forceResend  If true, resend to ALL rows (ignores existing QR column)
- * @returns {Object} { sent, skipped, failed, total, message }
+ * RESET_QR_STATUS — Admin utility to reset the QR Code column back to empty (Pending).
  */
-function sendQRCodeEmailsToAll_(forceResend) {
-  var ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
-  var sheet = ss.getSheetByName(CONFIG.SHEET_NAME);
+function handleResetQRStatus_(body) {
+  try {
+    var ss = getSpreadsheetForEvent_(body);
+    var sheet = getActiveRegistrationSheet_(ss, body);
+    if (!sheet || sheet.getLastRow() <= 1) {
+      return buildResponse("success", "No registrations found.", null);
+    }
+    var colMap = getRegistrationColumnMap_(sheet);
+    if (colMap && colMap.qrCode !== -1) {
+      var lastRow = sheet.getLastRow();
+      sheet.getRange(2, colMap.qrCode + 1, lastRow - 1, 1).clearContent();
+    }
+    return buildResponse("success", "QR status reset to Pending for all teams.", null);
+  } catch (err) {
+    return buildResponse("error", "Failed to reset QR status: " + err.toString(), null);
+  }
+}
+
+/**
+ * Core QR email batch function.
+ */
+function sendQRCodeEmailsToAll_(forceResend, body) {
+  var ss = getSpreadsheetForEvent_(body);
+  var sheet = getActiveRegistrationSheet_(ss, body);
 
   if (!sheet || sheet.getLastRow() <= 1) {
     return { sent: 0, skipped: 0, failed: 0, total: 0, message: "No registrations found." };
   }
 
-  // Ensure the QR Code column header exists
-  ensureQRCodeColumnHeader_(sheet);
-
+  var colMap = ensureSystemColumns_(sheet);
   var lastRow = sheet.getLastRow();
-  var numCols = Math.max(QR_CODE_COL, sheet.getLastColumn());
-  var data = sheet.getRange(2, 1, lastRow - 1, numCols).getValues();
+  var data = sheet.getRange(2, 1, lastRow - 1, sheet.getLastColumn()).getValues();
 
   var sent = 0;
   var skipped = 0;
@@ -522,53 +954,46 @@ function sendQRCodeEmailsToAll_(forceResend) {
 
   for (var i = 0; i < data.length; i++) {
     var row = data[i];
-    var rowIndex = i + 2; // 1-based, +1 for header
+    var rowIndex = i + 2;
 
-    var ticketNumber = (row[3] || "").toString().trim();  // Column D
-    var teamName     = (row[4] || "").toString().trim();   // Column E
-    var leaderName   = (row[5] || "").toString().trim();   // Column F
-    var leaderEmail  = (row[6] || "").toString().trim();   // Column G
-    var teamSize     = parseInt(row[10]) || 1;             // Column K
-    var regId        = (row[2] || "").toString().trim();   // Column C
-    var existingQR   = (row[QR_CODE_COL - 1] || "").toString().trim(); // QR Code column
+    var ticketNumber = (colMap.ticketNumber !== -1 ? (row[colMap.ticketNumber] || "") : "").toString().trim();
+    var leaderName   = (colMap.leaderName !== -1 ? (row[colMap.leaderName] || "") : "").toString().trim();
+    var teamName     = (colMap.teamName !== -1 ? (row[colMap.teamName] || "") : "").toString().trim() || (leaderName ? (leaderName + "'s Team") : ("Team " + (i + 1)));
+    var teamSize     = (colMap.teamSize !== -1 ? parseInt(row[colMap.teamSize]) : 0) || 1;
+    var regId        = (colMap.registrationId !== -1 ? (row[colMap.registrationId] || "") : "").toString().trim();
+    var existingQR   = (colMap.qrCode !== -1 ? (row[colMap.qrCode] || "") : "").toString().trim();
 
-    // Skip rows without a ticket number (incomplete registration)
     if (!ticketNumber) {
       skipped++;
       continue;
     }
 
-    // Skip if QR already sent (unless forceResend)
     if (existingQR && !forceResend) {
       skipped++;
       continue;
     }
 
-    // Generate QR code URL
     var qrUrl = generateQRCodeUrl_(ticketNumber);
-
-    // Collect ALL team members {name, email}
-    var members = collectTeamMembers_(row);
+    var members = collectTeamMembersFromRow_(row, colMap);
 
     if (members.length === 0) {
-      Logger.log("Row " + rowIndex + ": No valid emails found — skipping.");
       skipped++;
       continue;
     }
 
-    // Send a personalised QR email to EACH member individually
     var rowFailed = false;
     for (var m = 0; m < members.length; m++) {
       var member = members[m];
+      if (!member.email) continue;
       var emailData = {
         ticketNumber: ticketNumber,
         registrationId: regId,
         teamName: teamName,
         leaderName: leaderName,
-        recipientName: member.name,  // personalised greeting
-        teamSize: teamSize,
+        recipientName: member.name,
+        teamSize: Math.max(teamSize, members.length),
         qrUrl: qrUrl,
-        eventName: CONFIG.EVENT_NAME
+        eventName: (body && body.eventName) ? body.eventName.toString().trim() : CONFIG.EVENT_NAME
       };
 
       try {
@@ -579,73 +1004,24 @@ function sendQRCodeEmailsToAll_(forceResend) {
         Logger.log("Row " + rowIndex + " ❌ Email to " + member.email + " failed: " + emailErr.toString());
       }
 
-      // Small delay between individual emails to avoid rate limits
-      if (m < members.length - 1) {
-        Utilities.sleep(300);
-      }
+      if (m < members.length - 1) Utilities.sleep(300);
     }
 
     if (rowFailed) {
       failed++;
     } else {
-      // Write QR URL to the sheet (marks as "sent")
-      sheet.getRange(rowIndex, QR_CODE_COL).setValue(qrUrl);
+      if (colMap.qrCode !== -1) {
+        sheet.getRange(rowIndex, colMap.qrCode + 1).setValue(qrUrl);
+      }
       sent++;
     }
 
-    // Small delay to avoid hitting rate limits
-    if (i < data.length - 1) {
-      Utilities.sleep(500);
-    }
+    if (i < data.length - 1) Utilities.sleep(500);
   }
 
   var message = "QR email batch complete. Sent: " + sent + ", Skipped: " + skipped + ", Failed: " + failed + " (Total rows: " + total + ")";
   Logger.log(message);
   return { sent: sent, skipped: skipped, failed: failed, total: total, message: message };
-}
-
-/**
- * Ensure the "QR Code" header exists in the sheet.
- * If the sheet has fewer columns than QR_CODE_COL, the header is written.
- *
- * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet
- */
-function ensureQRCodeColumnHeader_(sheet) {
-  var lastCol = sheet.getLastColumn();
-  if (lastCol < QR_CODE_COL) {
-    sheet.getRange(1, QR_CODE_COL).setValue("QR Code");
-    sheet.getRange(1, QR_CODE_COL).setFontWeight("bold");
-  }
-}
-
-/**
- * Collect all unique team members (name + email) from a registration row.
- * Leader: name=5, email=6. Members 2-5: name/email at (11,12), (16,17), (21,22), (26,27).
- *
- * @param {Array} row  Row values array (0-indexed)
- * @returns {Array<{name: string, email: string}>} De-duplicated member list
- */
-function collectTeamMembers_(row) {
-  var memberSlots = [
-    { nameIdx: 5,  emailIdx: 6  },  // Leader  — F, G
-    { nameIdx: 11, emailIdx: 12 },  // Member 2 — L, M
-    { nameIdx: 16, emailIdx: 17 },  // Member 3 — Q, R
-    { nameIdx: 21, emailIdx: 22 },  // Member 4 — V, W
-    { nameIdx: 26, emailIdx: 27 }   // Member 5 — AA, AB
-  ];
-  var seen = {};
-  var members = [];
-
-  for (var i = 0; i < memberSlots.length; i++) {
-    var email = (row[memberSlots[i].emailIdx] || "").toString().trim().toLowerCase();
-    var name  = (row[memberSlots[i].nameIdx]  || "").toString().trim();
-    if (email && !seen[email]) {
-      seen[email] = true;
-      members.push({ name: name || "Team Member", email: email });
-    }
-  }
-
-  return members;
 }
 
 /**
@@ -872,8 +1248,8 @@ function handleRegister_(body) {
   }
 
   // ---- Get / create sheet ----
-  var ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
-  var sheet = ss.getSheetByName(CONFIG.SHEET_NAME);
+  var ss = getSpreadsheetForEvent_(body);
+  var sheet = getActiveRegistrationSheet_(ss, body);
 
   if (!sheet) {
     sheet = ss.insertSheet(CONFIG.SHEET_NAME);
@@ -888,6 +1264,8 @@ function handleRegister_(body) {
     sheet.getRange(1, 1, 1, REG_HEADERS.length).setFontWeight("bold");
     sheet.setFrozenRows(1);
   }
+
+  ensureQRCodeColumnHeader_(sheet);
 
   // ---- COMPREHENSIVE DUPLICATE CHECK ----
   // Check ALL emails (leader + members) against ALL existing registrations
@@ -962,6 +1340,11 @@ function handleRegister_(body) {
     }
   }
 
+  // Initial values for Verified (col 32), Attendance (col 33), QR Code (col 34)
+  row.push("FALSE");
+  row.push("No");
+  row.push("");
+
   // ---- Write to sheet ----
   sheet.appendRow(row);
 
@@ -985,13 +1368,15 @@ function handleRegister_(body) {
     ticketSuffix += ticketChars.charAt(Math.floor(Math.random() * ticketChars.length));
   }
   var ticketNumber = "TKT-" + regTimestamp + "-" + ticketSuffix;
+  var qrUrl = generateQRCodeUrl_(ticketNumber);
 
-  // ---- Update the row with Registration ID & Ticket Number ----
+  // ---- Update the row with Registration ID, Ticket Number, and QR Code URL ----
   var newLastRow = sheet.getLastRow();
   sheet.getRange(newLastRow, 3).setValue(registrationId);  // Column C
   sheet.getRange(newLastRow, 4).setValue(ticketNumber);     // Column D
+  sheet.getRange(newLastRow, QR_CODE_COL).setValue(qrUrl);   // Column 34 (QR Code)
 
-  // ---- Send confirmation email ----
+  // ---- Send confirmation & QR check-in email to ALL members ----
   try {
     sendRegistrationConfirmationEmail_({
       leaderName: leaderName,
@@ -1004,6 +1389,7 @@ function handleRegister_(body) {
       teamMembers: teamMembers,
       registrationId: registrationId,
       ticketNumber: ticketNumber,
+      qrUrl: qrUrl,
       serialNo: serialNo,
       eventName: eventName,
       eventDescription: eventDescription
@@ -1018,29 +1404,38 @@ function handleRegister_(body) {
     email: email,
     totalRegistered: totalRegistered,
     registrationId: registrationId,
-    ticketNumber: ticketNumber
+    ticketNumber: ticketNumber,
+    qrUrl: qrUrl
   });
 }
 
 /**
  * GET_SLOTS — returns total members registered (sum of team sizes)
  */
-function handleGetSlots_() {
+function handleGetSlots_(body) {
   try {
-    var ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
-    var sheet = ss.getSheetByName(CONFIG.SHEET_NAME);
+    var ss = getSpreadsheetForEvent_(body);
+    var sheet = getActiveRegistrationSheet_(ss, body);
 
     var totalMembers = 0;
+    var totalTeams = 0;
     if (sheet && sheet.getLastRow() > 1) {
-      // Column 11 (index K) = "Team Size"
-      var teamSizeCol = sheet.getRange(2, 11, sheet.getLastRow() - 1, 1).getValues();
-      for (var i = 0; i < teamSizeCol.length; i++) {
-        totalMembers += parseInt(teamSizeCol[i][0]) || 1;
+      var colMap = getRegistrationColumnMap_(sheet);
+      totalTeams = sheet.getLastRow() - 1;
+
+      if (colMap && colMap.teamSize !== -1) {
+        var teamSizeCol = sheet.getRange(2, colMap.teamSize + 1, totalTeams, 1).getValues();
+        for (var i = 0; i < teamSizeCol.length; i++) {
+          totalMembers += parseInt(teamSizeCol[i][0]) || 4;
+        }
+      } else {
+        totalMembers = totalTeams * 4;
       }
     }
 
     return buildResponse("success", "Slots retrieved.", {
-      totalRegistered: totalMembers
+      totalRegistered: totalMembers,
+      totalTeams: totalTeams
     });
   } catch (err) {
     return buildResponse("error", "Could not retrieve slot count.", null);
@@ -1050,64 +1445,50 @@ function handleGetSlots_() {
 /**
  * GET_REGISTRATIONS — returns all registrations from the spreadsheet
  */
-function handleGetRegistrations_() {
+function handleGetRegistrations_(body) {
   try {
-    var ss = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
-    var sheet = ss.getSheetByName(CONFIG.SHEET_NAME);
+    var ss = getSpreadsheetForEvent_(body);
+    var sheet = getActiveRegistrationSheet_(ss, body);
 
     if (!sheet || sheet.getLastRow() <= 1) {
       return buildResponse("success", "No registrations found.", []);
     }
 
+    var colMap = ensureSystemColumns_(sheet);
     var lastRow = sheet.getLastRow();
-    var data = sheet.getRange(2, 1, lastRow - 1, REG_HEADERS.length).getValues();
+    var data = sheet.getRange(2, 1, lastRow - 1, sheet.getLastColumn()).getValues();
     var registrations = [];
 
     for (var i = 0; i < data.length; i++) {
       var row = data[i];
 
-      // Build members array (leader + up to 4 additional members)
-      var members = [];
-
-      // Leader is always member 1
-      members.push({
-        name: (row[5] || "").toString(),
-        email: (row[6] || "").toString(),
-        phone: (row[7] || "").toString(),
-        branch: (row[8] || "").toString(),
-        section: (row[9] || "").toString(),
-        isLeader: true
-      });
-
-      // Additional members (columns 11-30, groups of 5)
-      for (var m = 0; m < 4; m++) {
-        var baseCol = 11 + (m * 5);
-        var memberName = (row[baseCol] || "").toString().trim();
-        if (memberName) {
-          members.push({
-            name: memberName,
-            email: (row[baseCol + 1] || "").toString(),
-            phone: (row[baseCol + 2] || "").toString(),
-            branch: (row[baseCol + 3] || "").toString(),
-            section: (row[baseCol + 4] || "").toString(),
-            isLeader: false
-          });
-        }
-      }
+      var members = collectTeamMembersFromRow_(row, colMap);
+      var leaderName = (colMap.leaderName !== -1 ? (row[colMap.leaderName] || "") : "").toString().trim();
+      var teamName = (colMap.teamName !== -1 ? (row[colMap.teamName] || "") : "").toString().trim() || (leaderName ? (leaderName + "'s Team") : ("Team " + (i + 1)));
+      var teamSize = (colMap.teamSize !== -1 ? parseInt(row[colMap.teamSize]) : 0) || members.length || 1;
+      var timestamp = (colMap.timestamp !== -1 ? (row[colMap.timestamp] || "") : "").toString();
+      var regId = (colMap.registrationId !== -1 ? (row[colMap.registrationId] || "") : "").toString();
+      var ticketNum = (colMap.ticketNumber !== -1 ? (row[colMap.ticketNumber] || "") : "").toString();
+      var verifiedVal = (colMap.verified !== -1 ? (row[colMap.verified] || "") : "").toString();
+      var isVerified = verifiedVal.toUpperCase() === "TRUE" || verifiedVal.toLowerCase() === "yes";
+      var attendanceVal = (colMap.attendance !== -1 ? (row[colMap.attendance] || "") : "").toString().trim();
+      var attendance = attendanceVal || (isVerified ? "Yes" : "No");
+      var qrUrl = (colMap.qrCode !== -1 ? (row[colMap.qrCode] || "") : "").toString().trim();
 
       registrations.push({
-        serialNo: row[0],
-        timestamp: (row[1] || "").toString(),
-        registrationId: (row[2] || "").toString(),
-        ticketNumber: (row[3] || "").toString(),
-        teamName: (row[4] || "").toString(),
-        eventName: CONFIG.EVENT_NAME,
-        teamSize: parseInt(row[10]) || 1,
+        serialNo: i + 1,
+        timestamp: timestamp,
+        registrationId: regId,
+        ticketNumber: ticketNum,
+        teamName: teamName,
+        eventName: (body && body.eventName) ? body.eventName.toString().trim() : CONFIG.EVENT_NAME,
+        teamSize: teamSize,
         members: members,
-        registeredBy: (row[5] || "").toString(),
-        isVerified: (row[VERIFIED_COL - 1] || "").toString().toUpperCase() === "TRUE",
-        qrCodeUrl: (row[QR_CODE_COL - 1] || "").toString(),
-        qrEmailSent: !!(row[QR_CODE_COL - 1] || "").toString().trim()
+        registeredBy: leaderName,
+        isVerified: isVerified,
+        attendance: attendance,
+        qrCodeUrl: qrUrl,
+        qrEmailSent: !!qrUrl
       });
     }
 
@@ -1498,6 +1879,25 @@ function verifyAndConsumeOtp_(email, otp) {
  * @returns {Object|null} Admin document data or null
  */
 function getFirestoreAdmin_(email) {
+  var normalizedEmail = (email || "").toString().trim().toLowerCase();
+
+  // 1. Check local admin whitelist in CONFIG (Fail-safe)
+  if (CONFIG.ADMIN_EMAILS && Array.isArray(CONFIG.ADMIN_EMAILS)) {
+    for (var a = 0; a < CONFIG.ADMIN_EMAILS.length; a++) {
+      var item = CONFIG.ADMIN_EMAILS[a];
+      var adminEmail = (typeof item === "string" ? item : (item.email || "")).toLowerCase();
+      if (adminEmail === normalizedEmail) {
+        return {
+          email: normalizedEmail,
+          name: typeof item === "object" && item.name ? item.name : "Admin",
+          role: typeof item === "object" && item.role ? item.role : "admin",
+          active: true
+        };
+      }
+    }
+  }
+
+  // 2. Query Firestore admins collection
   try {
     var url = CONFIG.FIRESTORE_BASE_URL + ":runQuery?key=" + CONFIG.FIREBASE_API_KEY;
 
@@ -1508,7 +1908,7 @@ function getFirestoreAdmin_(email) {
           fieldFilter: {
             field: { fieldPath: "email" },
             op: "EQUAL",
-            value: { stringValue: email }
+            value: { stringValue: normalizedEmail }
           }
         },
         limit: 1
@@ -1665,7 +2065,7 @@ function sendViaAccount_(toAddresses, subject, plainText, htmlBody, senderAccoun
         body: plainText,
         htmlBody: htmlBody,
         name: senderAccount.name,
-        replyTo: CONFIG.EMAIL_SENDER_EMAIL  // Replies go to 24pa1a5721@vishnu.edu.in
+        replyTo: CONFIG.EMAIL_SENDER_EMAIL  // Replies go to 24pa1a5723@vishnu.edu.in
       });
       Logger.log("Email sent successfully to " + toAddresses[i] + " via sender " + senderAccount.id);
     } catch (sendErr) {
@@ -1843,17 +2243,24 @@ function sendEmailWithRotation_(toAddresses, subject, plainText, htmlBody) {
 // ============================================================================
 
 /**
- * Send registration confirmation email to ALL team members (leader + members)
+ * Send registration confirmation & QR check-in email to ALL team members (leader + members)
  */
 function sendRegistrationConfirmationEmail_(data) {
   var evtName = data.eventName || CONFIG.EVENT_NAME;
-  var subject = "Registration Confirmed \u2014 " + evtName;
+  var subject = "Registration Confirmed & QR Pass — " + evtName + " (" + data.ticketNumber + ")";
   var htmlBody = getRegistrationEmailTemplate_(data);
-  var plainText = "Registration Confirmed for " + evtName + "! Your Registration ID: " + data.registrationId + ", Ticket: " + data.ticketNumber;
+  var plainText = "Registration Confirmed for " + evtName + "!\n\n" +
+    "Registration ID: " + data.registrationId + "\n" +
+    "Ticket Number: " + data.ticketNumber + "\n" +
+    (data.teamName ? "Team: " + data.teamName + "\n" : "") +
+    "Team Leader: " + data.leaderName + "\n" +
+    (data.qrUrl ? "QR Check-In Pass: " + data.qrUrl + "\n\n" : "\n") +
+    "Show this QR code at the venue reporting desk to check in and mark your attendance.\n" +
+    "Only ONE team member needs to present this QR pass to mark attendance for the whole team.";
 
   // Collect all unique emails (leader + team members)
   var allEmails = {};
-  allEmails[data.email.toLowerCase()] = true;
+  if (data.email) allEmails[data.email.toLowerCase().trim()] = true;
 
   if (data.teamMembers && data.teamMembers.length > 0) {
     for (var i = 0; i < data.teamMembers.length; i++) {
@@ -1882,7 +2289,7 @@ function sendOtpEmail_(email, otp, adminName) {
 }
 
 /**
- * Professional HTML email template for registration confirmation.
+ * Professional HTML email template for registration confirmation & QR Check-in Pass.
  * Fully dynamic — uses data.eventName & data.eventDescription
  * when available, otherwise falls back to CONFIG.EVENT_NAME.
  * Branding: #2e3190 (primary), #eb4d28 (accent), white.
@@ -1951,18 +2358,41 @@ function getRegistrationEmailTemplate_(data) {
     '<table width="560" cellpadding="0" cellspacing="0" style="background:#ffffff;border-radius:12px;overflow:hidden;box-shadow:0 4px 24px rgba(0,0,0,0.08);">' +
 
     // ---- Header Banner ----
-    '<tr><td style="background:linear-gradient(135deg,#2e3190 0%,#1a1d5e 100%);padding:40px;text-align:center;">' +
+    '<tr><td style="background:linear-gradient(135deg,#2e3190 0%,#1a1d5e 100%);padding:36px 40px;text-align:center;">' +
     '<p style="margin:0 0 6px;color:rgba(255,255,255,0.7);font-size:11px;text-transform:uppercase;letter-spacing:2px;">You\'re registered for</p>' +
     '<h1 style="margin:0 0 8px;color:#ffffff;font-size:28px;font-weight:800;letter-spacing:1px;text-transform:uppercase;">' + evtName + '</h1>' +
-    '<div style="display:inline-block;background:#eb4d28;color:#fff;font-size:12px;font-weight:700;padding:5px 16px;border-radius:20px;letter-spacing:1px;">REGISTRATION CONFIRMED</div>' +
+    '<div style="display:inline-block;background:#eb4d28;color:#fff;font-size:12px;font-weight:700;padding:5px 16px;border-radius:20px;letter-spacing:1px;">CONFIRMED &amp; QR CHECK-IN PASS</div>' +
     '</td></tr>' +
 
     // ---- Greeting ----
-    '<tr><td style="padding:32px 40px 20px;">' +
+    '<tr><td style="padding:28px 40px 14px;">' +
     '<p style="margin:0 0 6px;color:#1f2937;font-size:17px;">Hello <strong>' + data.leaderName + '</strong>,</p>' +
     '<p style="margin:0;color:#6b7280;font-size:14px;line-height:1.7;">Thank you for registering for <strong style="color:#eb4d28;">' + evtName + '</strong>! ' +
     (data.teamSize > 1 ? 'We\'re excited to have your team participate.' : 'We\'re excited to have you participate.') +
+    ' Present the QR code below at the reporting desk to record your team\'s attendance.' +
     '</p>' +
+    '</td></tr>' +
+
+    // ---- QR Code Attendance Pass (centered) ----
+    (data.qrUrl ?
+    '<tr><td style="padding:16px 40px 10px;text-align:center;">' +
+    '<div style="display:inline-block;background:#f8f9fa;border:2px solid #2e3190;border-radius:16px;padding:22px;box-shadow:0 4px 14px rgba(46,49,144,0.08);">' +
+    '<p style="margin:0 0 10px;font-size:11px;font-weight:700;color:#2e3190;text-transform:uppercase;letter-spacing:2px;">VENUE ATTENDANCE CHECK-IN PASS</p>' +
+    '<img src="' + data.qrUrl + '" alt="QR Ticket for ' + data.ticketNumber + '" width="240" height="240" style="display:block;margin:0 auto;border-radius:8px;" />' +
+    '<p style="margin:12px 0 0;font-family:\'Courier New\',monospace;font-size:18px;font-weight:800;color:#eb4d28;letter-spacing:2px;">' + data.ticketNumber + '</p>' +
+    '</div>' +
+    '</td></tr>' : '') +
+
+    // ---- Attendance Reporting Instructions ----
+    '<tr><td style="padding:10px 40px 20px;">' +
+    '<div style="background:#f0fdf4;border-left:4px solid #16a34a;border-radius:0 8px 8px 0;padding:16px 18px;">' +
+    '<h4 style="margin:0 0 8px;color:#15803d;font-size:14px;font-weight:700;">📍 Venue Reporting & Attendance Verification</h4>' +
+    '<ul style="margin:0;padding:0 0 0 18px;color:#166534;font-size:13px;line-height:1.8;">' +
+    '<li>Show this QR code at the event reporting / check-in desk upon arrival.</li>' +
+    '<li>The coordinators will scan this QR code to mark your team\'s attendance as <strong>Attended (Yes)</strong>.</li>' +
+    '<li>Only ONE team member needs to present this QR pass to mark attendance for the whole team.</li>' +
+    '</ul>' +
+    '</div>' +
     '</td></tr>' +
 
     // ---- Event Description ----
@@ -2017,7 +2447,7 @@ function getRegistrationEmailTemplate_(data) {
     // ---- Important Note ----
     '<tr><td style="padding:0 40px 30px;">' +
     '<div style="background:#fef3f2;border-left:4px solid #eb4d28;border-radius:0 8px 8px 0;padding:14px 18px;">' +
-    '<p style="margin:0;color:#991b1b;font-size:13px;"><strong>Important:</strong> Please save your Registration ID and Ticket Number for future reference. You may need them at the event venue for check-in.</p>' +
+    '<p style="margin:0;color:#991b1b;font-size:13px;"><strong>Important:</strong> Keep this QR Pass handy on your mobile phone for scanning when reporting at the event venue.</p>' +
     '</div>' +
     '</td></tr>' +
 
@@ -2413,7 +2843,8 @@ function SETUP_SPREADSHEET() {
     30: 100,  // AD: Member 5 Branch
     31: 80,   // AE: Member 5 Section
     32: 80,   // AF: Verified
-    33: 320   // AG: QR Code
+    33: 100,  // AG: Attendance
+    34: 320   // AH: QR Code
   };
 
   for (var col in columnWidths) {
@@ -2803,7 +3234,8 @@ function SEND_QR_EMAILS_FORCE_RESEND() {
  * Select this function in the dropdown → click ▶ Run.
  */
 function TEST_EVERYTHING() {
-  var TEST_EMAIL = "24pa1a5716@vishnu.edu.in";
+  var activeEmail = Session.getActiveUser().getEmail();
+  var TEST_EMAIL = activeEmail || "24pa1a5723@vishnu.edu.in";
   var passed = 0;
   var failed = 0;
   var warnings = 0;
@@ -3026,7 +3458,8 @@ function TEST_EVERYTHING() {
  * Run this if you only want to verify email sending works.
  */
 function TEST_SEND_EMAIL_ONLY() {
-  var TEST_EMAIL = "24pa1a5716@vishnu.edu.in";
+  var activeEmail = Session.getActiveUser().getEmail();
+  var TEST_EMAIL = activeEmail || "24pa1a5723@vishnu.edu.in";
   Logger.log("=== QUICK EMAIL TEST ===");
   Logger.log("Sending test email to: " + TEST_EMAIL);
 

@@ -1,0 +1,89 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // HELPER FUNCTIONS
+    // =========================================================================
+
+    // Check if user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if request is from the owner matching UID
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if user is an authorized admin
+    // Checks if UID or email exists in the /admins collection, or custom admin claim
+    function isAdmin() {
+      return isAuthenticated() && (
+        (request.auth.token != null && request.auth.token.admin == true) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (request.auth.token.email != null &&
+         exists(/databases/$(database)/documents/admins/$(request.auth.token.email)))
+      );
+    }
+
+    // =========================================================================
+    // COLLECTION RULES
+    // =========================================================================
+
+    // 1. Verified Users Collection (Firebase Auth Google Sign-In)
+    // Document ID is user.uid (used in src/services/authService.ts)
+    match /verified_users/{userId} {
+      allow read, write: if isOwner(userId) || isAdmin();
+    }
+
+    // 2. Users Collection (General user profiles)
+    match /users/{userId} {
+      allow read, write: if isOwner(userId) || isAdmin();
+    }
+
+    // 3. Admins Collection (Admin Whitelist / Metadata)
+    // - Admin documents can be read by authenticated user checking their own email/uid, or by admins
+    // - Admin documents can ONLY be created, updated, or deleted by existing admins
+    match /admins/{adminId} {
+      allow get: if isAuthenticated() && (
+        request.auth.uid == adminId ||
+        (request.auth.token.email != null && request.auth.token.email == resource.data.email) ||
+        isAdmin()
+      );
+      allow list: if isAdmin();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // 4. Events Collection
+    // - Publicly readable so event details can be displayed to visitors
+    // - Create / Update / Delete restricted to authorized admins only
+    match /events/{eventId} {
+      allow read: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    // 5. Registrations Collection
+    // - Creation allowed for participants submitting event registrations
+    // - Read allowed for admins or the registered participant
+    // - Update / Delete allowed for admins only
+    match /registrations/{registrationId} {
+      allow create: if true;
+      allow read: if isAdmin() || (
+        isAuthenticated() && (
+          request.auth.uid == resource.data.userId ||
+          (request.auth.token.email != null && (
+            request.auth.token.email == resource.data.email ||
+            request.auth.token.email == resource.data.leaderEmail
+          ))
+        )
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    // Default fallback: deny all unspecified reads and writes
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

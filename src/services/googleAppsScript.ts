@@ -6,7 +6,9 @@ interface FormSubmissionData {
   branch: string;
   section: string;
   teamName: string;
+  /** Total team size including team leader (e.g., 3 or 4) */
   teamSize: number;
+  /** Additional team members (e.g., Member 2, Member 3, Member 4 for a team of 4) */
   teamMembers: Array<{
     name: string;
     email: string;
@@ -15,6 +17,8 @@ interface FormSubmissionData {
     section: string;
   }>;
   timestamp?: string;
+  eventId?: string;
+  spreadsheetId?: string;
   /** Optional — sent from dynamic event pages for email personalisation */
   eventName?: string;
   eventDescription?: string;
@@ -90,20 +94,64 @@ export const submitFormToGAS = async (
  * Fetch registered slot count from the backend (GET_SLOTS)
  * Returns the total number of members registered.
  */
-export const fetchRegisteredSlots = async (): Promise<number> => {
-  const url = getGASUrl();
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain' },
-    body: JSON.stringify({ action: 'GET_SLOTS' }),
-    redirect: 'follow',
-  });
-  const text = await response.text();
-  const result = JSON.parse(text);
-  if (result.status === 'success' && result.data) {
-    return result.data.totalRegistered ?? 0;
+export const fetchRegisteredSlots = async (eventId?: string, spreadsheetId?: string): Promise<number> => {
+  const stats = await fetchRegisteredStats(eventId, spreadsheetId);
+  return stats.totalRegistered;
+};
+
+/**
+ * Fetch live team and participant count directly from the Google Spreadsheet (GET_SLOTS).
+ */
+export const fetchRegisteredStats = async (
+  eventId?: string,
+  spreadsheetId?: string,
+): Promise<{ totalRegistered: number; totalTeams: number }> => {
+  try {
+    const url = getGASUrl();
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ action: 'GET_SLOTS', eventId, spreadsheetId }),
+      redirect: 'follow',
+    });
+    const text = await response.text();
+    const result = JSON.parse(text);
+    if (result.status === 'success' && result.data) {
+      const totalRegistered = Number(result.data.totalRegistered ?? 0);
+      const totalTeams = Number(result.data.totalTeams ?? (totalRegistered > 0 ? Math.ceil(totalRegistered / 4) : 0));
+      return { totalRegistered, totalTeams };
+    }
+    return { totalRegistered: 0, totalTeams: 0 };
+  } catch {
+    return { totalRegistered: 0, totalTeams: 0 };
   }
-  return 0;
+};
+
+/**
+ * Fetch all registrations directly from the Google Spreadsheet (GET_REGISTRATIONS).
+ */
+export const fetchRegistrationsFromGAS = async (
+  eventId?: string,
+  spreadsheetId?: string,
+  eventName?: string,
+): Promise<any[]> => {
+  try {
+    const url = getGASUrl();
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ action: 'GET_REGISTRATIONS', eventId, spreadsheetId, eventName }),
+      redirect: 'follow',
+    });
+    const text = await response.text();
+    const result = JSON.parse(text);
+    if (result.status === 'success' && Array.isArray(result.data)) {
+      return result.data;
+    }
+    return [];
+  } catch {
+    return [];
+  }
 };
 
 /* ===== Registration Status (Admin Start / Stop) ===== */
@@ -185,6 +233,8 @@ export const prepareFormData = (
   teamMembers: Array<{ name: string; email: string; phone: string; branch: string; section: string }>,
   eventName?: string,
   eventDescription?: string,
+  eventId?: string,
+  spreadsheetId?: string,
 ): FormSubmissionData => {
   const data: FormSubmissionData = {
     leaderName: leaderName.trim(),
@@ -204,6 +254,8 @@ export const prepareFormData = (
   };
   if (eventName) data.eventName = eventName;
   if (eventDescription) data.eventDescription = eventDescription;
+  if (eventId) data.eventId = eventId;
+  if (spreadsheetId) data.spreadsheetId = spreadsheetId;
   return data;
 };
 
@@ -228,12 +280,14 @@ export interface VerifyTicketResponse {
  */
 export const verifyTicket = async (
   ticketNumber: string,
+  eventId?: string,
+  spreadsheetId?: string,
 ): Promise<VerifyTicketResponse> => {
   const url = getGASUrl();
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain' },
-    body: JSON.stringify({ action: 'VERIFY_TICKET', ticketNumber }),
+    body: JSON.stringify({ action: 'VERIFY_TICKET', ticketNumber, eventId, spreadsheetId }),
     redirect: 'follow',
   });
   const text = await response.text();
@@ -246,12 +300,14 @@ export const verifyTicket = async (
 export const setVerificationStatus = async (
   ticketNumber: string,
   verified: boolean,
+  eventId?: string,
+  spreadsheetId?: string,
 ): Promise<VerifyTicketResponse> => {
   const url = getGASUrl();
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain' },
-    body: JSON.stringify({ action: 'SET_VERIFICATION', ticketNumber, verified }),
+    body: JSON.stringify({ action: 'SET_VERIFICATION', ticketNumber, verified, eventId, spreadsheetId }),
     redirect: 'follow',
   });
   const text = await response.text();
@@ -283,12 +339,15 @@ export interface SendQREmailsResponse {
  */
 export const sendQREmails = async (
   forceResend = false,
+  eventId?: string,
+  spreadsheetId?: string,
+  eventName?: string,
 ): Promise<SendQREmailsResponse> => {
   const url = getGASUrl();
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain' },
-    body: JSON.stringify({ action: 'SEND_QR_EMAILS', forceResend }),
+    body: JSON.stringify({ action: 'SEND_QR_EMAILS', forceResend, eventId, spreadsheetId, eventName }),
     redirect: 'follow',
   });
   const text = await response.text();
@@ -308,19 +367,53 @@ export interface SendQREmailSingleResponse {
 }
 
 /**
- * Send QR email to a single team by ticket number.
+ * Send QR email to a single team (or specific team member) by ticket number.
  */
 export const sendQREmailSingle = async (
   ticketNumber: string,
-  forceResend = false,
+  forceResend = true,
+  eventId?: string,
+  spreadsheetId?: string,
+  eventName?: string,
+  targetEmail?: string,
 ): Promise<SendQREmailSingleResponse> => {
   const url = getGASUrl();
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain' },
-    body: JSON.stringify({ action: 'SEND_QR_EMAIL_SINGLE', ticketNumber, forceResend }),
+    body: JSON.stringify({
+      action: 'SEND_QR_EMAIL_SINGLE',
+      ticketNumber,
+      forceResend,
+      eventId,
+      spreadsheetId,
+      eventName,
+      targetEmail,
+    }),
     redirect: 'follow',
   });
   const text = await response.text();
   return JSON.parse(text) as SendQREmailSingleResponse;
+};
+
+/**
+ * Reset all QR Code columns to empty (Pending) in the spreadsheet.
+ */
+export const resetQRStatus = async (
+  eventId?: string,
+  spreadsheetId?: string,
+): Promise<{ status: string; message: string }> => {
+  const url = getGASUrl();
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain' },
+    body: JSON.stringify({
+      action: 'RESET_QR_STATUS',
+      eventId,
+      spreadsheetId,
+    }),
+    redirect: 'follow',
+  });
+  const text = await response.text();
+  return JSON.parse(text);
 };

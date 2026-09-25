@@ -34,7 +34,12 @@ export default function AdminDashboard() {
     setQrEmailSending(true);
     setQrEmailResult(null);
     try {
-      const res = await sendQREmails(forceResend);
+      const res = await sendQREmails(
+        forceResend,
+        'sharkz-2026',
+        '1-SiRyWfFxQATg6mqPzzjuhlFlln9oyAxTCe5ITc52p8',
+        'SharkZ'
+      );
       if (res.status === 'success') {
         setQrEmailResult({
           type: 'success',
