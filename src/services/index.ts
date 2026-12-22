@@ -1,4 +1,9 @@
-// Services index - Export all services from here
-// Firebase is lazy-loaded only when needed — not re-exported here
-export * from './googleAppsScript';
-export * from './adminAuthService';
+export * from './authService';
+export * from './attendanceService';
+export * from './checkInService';
+export * from './eventService';
+export * from './firebaseConfig';
+export * from './firebaseService';
+export * from './googleSheetsService';
+export * from './participantService';
+export * from './ticketService';
