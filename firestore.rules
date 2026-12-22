@@ -2,86 +2,70 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // =========================================================================
-    // HELPER FUNCTIONS
-    // =========================================================================
-
-    // Check if user is authenticated
     function isAuthenticated() {
-      return request.auth != null;
+      return request.auth != null && request.auth.token.email != null;
     }
 
-    // Check if request is from the owner matching UID
-    function isOwner(userId) {
-      return isAuthenticated() && request.auth.uid == userId;
+    // Strict allowlist of the 5 authorized GDG VITB admins
+    function isAuthorizedAdminEmail() {
+      return isAuthenticated() && request.auth.token.email in [
+        '24pa1a5723@vishnu.edu.in',
+        '25pa1a05j5@vishnu.edu.in',
+        '24pa1a12d7@vishnu.edu.in',
+        '24pa1a1295@vishnu.edu.in',
+        '25pa1a12d6@vishnu.edu.in'
+      ];
     }
 
-    // Check if user is an authorized admin
-    // Checks if UID or email exists in the /admins collection, or custom admin claim
-    function isAdmin() {
+    function isSuperAdmin() {
       return isAuthenticated() && (
-        (request.auth.token != null && request.auth.token.admin == true) ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
-        (request.auth.token.email != null &&
-         exists(/databases/$(database)/documents/admins/$(request.auth.token.email)))
+        request.auth.token.email == '24pa1a5723@vishnu.edu.in' ||
+        (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'super_admin')
       );
     }
 
-    // =========================================================================
-    // COLLECTION RULES
-    // =========================================================================
-
-    // 1. Verified Users Collection (Firebase Auth Google Sign-In)
-    // Document ID is user.uid (used in src/services/authService.ts)
-    match /verified_users/{userId} {
-      allow read, write: if isOwner(userId) || isAdmin();
-    }
-
-    // 2. Users Collection (General user profiles)
-    match /users/{userId} {
-      allow read, write: if isOwner(userId) || isAdmin();
-    }
-
-    // 3. Admins Collection (Admin Whitelist / Metadata)
-    // - Admin documents can be read by authenticated user checking their own email/uid, or by admins
-    // - Admin documents can ONLY be created, updated, or deleted by existing admins
-    match /admins/{adminId} {
-      allow get: if isAuthenticated() && (
-        request.auth.uid == adminId ||
-        (request.auth.token.email != null && request.auth.token.email == resource.data.email) ||
-        isAdmin()
-      );
-      allow list: if isAdmin();
-      allow create, update, delete: if isAdmin();
-    }
-
-    // 4. Events Collection
-    // - Publicly readable so event details can be displayed to visitors
-    // - Create / Update / Delete restricted to authorized admins only
-    match /events/{eventId} {
-      allow read: if true;
-      allow create, update, delete: if isAdmin();
-    }
-
-    // 5. Registrations Collection
-    // - Creation allowed for participants submitting event registrations
-    // - Read allowed for admins or the registered participant
-    // - Update / Delete allowed for admins only
-    match /registrations/{registrationId} {
-      allow create: if true;
-      allow read: if isAdmin() || (
+    function isAdmin() {
+      return isAuthorizedAdminEmail() || (
         isAuthenticated() && (
-          request.auth.uid == resource.data.userId ||
-          (request.auth.token.email != null && (
-            request.auth.token.email == resource.data.email ||
-            request.auth.token.email == resource.data.leaderEmail
-          ))
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+          exists(/databases/$(database)/documents/admins/$(request.auth.token.email))
         )
       );
-      allow update, delete: if isAdmin();
     }
 
-    // Default fallback: deny all unspecified reads and writes
+    // Admins collection (admin1..admin5)
+    match /admins/{adminDocId} {
+      allow read: if isAdmin();
+      allow create, update: if isAuthorizedAdminEmail();
+      allow delete: if isSuperAdmin();
+    }
+
+    // Events configuration collection
+    match /events/{eventId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if isSuperAdmin();
+    }
+
+    // Registrations collection (when Firebase source is used)
+    match /registrations/{registrationId} {
+      allow read: if isAdmin();
+      allow create, update: if isAdmin();
+      allow delete: if isSuperAdmin();
+    }
+
+    // Attendance records
+    match /attendance/{attendanceId} {
+      allow read, create, update: if isAdmin();
+      allow delete: if isSuperAdmin();
+    }
+
+    // Check-in audit logs
+    match /checkin_logs/{logId} {
+      allow read, create: if isAdmin();
+      allow update, delete: if false;
+    }
+
     match /{document=**} {
       allow read, write: if false;
     }

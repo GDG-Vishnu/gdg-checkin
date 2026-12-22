@@ -1,105 +1,77 @@
-/**
- * Event CRUD service — backed by Google Apps Script / Google Sheets.
- * Events persist server-side and survive page reloads, browser changes, etc.
- */
+import { DEFAULT_EVENT_CONFIG, extractSpreadsheetId } from '../config/eventConfig';
 import type { EventConfig } from '../types/event';
+import { getFirestoreDb } from './firebase';
+import { getFirebaseCollections, isFirebaseConfigValid } from './firebaseConfig';
 
-/* ---- helper ---- */
-const getGASUrl = (): string => {
-  const url =
-    import.meta.env.VITE_GOOGLE_APPS_SCRIPT_URL ||
-    import.meta.env.VITE_ADMIN_AUTH_GAS_URL;
-  if (!url) throw new Error('Google Apps Script URL not configured');
-  return url;
-};
+export const getDefaultEventConfig = (): EventConfig => ({ ...DEFAULT_EVENT_CONFIG });
 
-const postToGAS = async <T>(payload: Record<string, unknown>): Promise<T> => {
-  const url = getGASUrl();
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain' },
-    body: JSON.stringify(payload),
-    redirect: 'follow',
-  });
-  const text = await response.text();
-  return JSON.parse(text) as T;
-};
-
-interface GASResponse<T> {
-  status: 'success' | 'error';
-  message: string;
-  data: T;
-}
-
-/* ---- reads ---- */
-export const getEvents = async (): Promise<EventConfig[]> => {
-  const res = await postToGAS<GASResponse<EventConfig[]>>({
-    action: 'GET_EVENTS',
-  });
-  if (res.status === 'success' && Array.isArray(res.data)) {
-    return res.data;
+export const fetchEventConfig = async (): Promise<EventConfig> => {
+  const fallback = getDefaultEventConfig();
+  if (!isFirebaseConfigValid() || !fallback.eventId) {
+    return fallback;
   }
-  return [];
-};
 
-export const getActiveEvents = async (): Promise<EventConfig[]> => {
-  const all = await getEvents();
-  return all.filter((e) => e.isActive);
-};
-
-export const getEventById = async (
-  id: string,
-): Promise<EventConfig | null> => {
   try {
-    const res = await postToGAS<GASResponse<EventConfig>>({
-      action: 'GET_EVENTS',
-      eventId: id,
-    });
-    if (res.status === 'success' && res.data && res.data.id) {
-      return res.data;
-    }
-    return null;
+    const db = await getFirestoreDb();
+    const { events } = getFirebaseCollections();
+    const { doc, getDoc } = await import('firebase/firestore');
+    const snap = await getDoc(doc(db, events, fallback.eventId));
+    if (!snap.exists()) return fallback;
+
+    const data = snap.data();
+    return {
+      ...fallback,
+      eventId: (data.eventId as string) || fallback.eventId,
+      eventName: (data.eventName as string) || fallback.eventName,
+      eventDate: (data.eventDate as string) ?? fallback.eventDate,
+      eventTime: (data.eventTime as string) ?? fallback.eventTime,
+      venue: (data.venue as string) ?? fallback.venue,
+      eventDescription: (data.eventDescription as string) ?? fallback.eventDescription,
+      eventLogo: (data.eventLogo as string) ?? fallback.eventLogo,
+      organizerName: (data.organizerName as string) || fallback.organizerName,
+      registrationDataSource:
+        data.registrationDataSource === 'google_sheets' ? 'google_sheets' : fallback.registrationDataSource,
+      registrationCapacity:
+        typeof data.registrationCapacity === 'number'
+          ? data.registrationCapacity
+          : fallback.registrationCapacity,
+      spreadsheetUrl: (data.spreadsheetUrl as string) ?? fallback.spreadsheetUrl,
+      spreadsheetId:
+        extractSpreadsheetId((data.spreadsheetUrl as string) || (data.spreadsheetId as string)) ||
+        fallback.spreadsheetId,
+      sheetName: (data.sheetName as string) ?? fallback.sheetName,
+    };
   } catch {
-    return null;
+    return fallback;
   }
 };
 
-/* ---- writes ---- */
-export const createEvent = async (data: {
-  eventName: string;
-  eventDescription: string;
-  totalSlots: number;
-  teamSize: number;
-}): Promise<EventConfig | null> => {
-  const res = await postToGAS<GASResponse<EventConfig>>({
-    action: 'CREATE_EVENT',
-    ...data,
-  });
-  if (res.status === 'success' && res.data) {
-    return res.data;
+export const saveEventConfig = async (config: EventConfig): Promise<EventConfig> => {
+  if (!isFirebaseConfigValid()) {
+    throw new Error('Firebase is not configured. Update .env.local or configure Firebase first.');
   }
-  throw new Error(res.message || 'Failed to create event');
-};
-
-export const updateEvent = async (
-  id: string,
-  updates: Partial<Omit<EventConfig, 'id' | 'createdAt'>>,
-): Promise<EventConfig | null> => {
-  const res = await postToGAS<GASResponse<EventConfig>>({
-    action: 'UPDATE_EVENT',
-    eventId: id,
-    ...updates,
-  });
-  if (res.status === 'success' && res.data) {
-    return res.data;
+  if (!config.eventId.trim()) {
+    throw new Error('An Event ID is required before saving event configuration.');
   }
-  throw new Error(res.message || 'Failed to update event');
-};
 
-export const deleteEvent = async (id: string): Promise<boolean> => {
-  const res = await postToGAS<GASResponse<{ id: string }>>({
-    action: 'DELETE_EVENT',
-    eventId: id,
-  });
-  return res.status === 'success';
+  const db = await getFirestoreDb();
+  const { events } = getFirebaseCollections();
+  const { doc, setDoc } = await import('firebase/firestore');
+
+  const payload: EventConfig = {
+    ...config,
+    eventId: config.eventId.trim(),
+    eventName: config.eventName.trim(),
+  };
+
+  await setDoc(
+    doc(db, events, payload.eventId),
+    {
+      ...payload,
+      updatedAt: new Date().toISOString(),
+    },
+    { merge: true },
+  );
+
+  return payload;
 };

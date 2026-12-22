@@ -1,0 +1,18 @@
+{
+  "name": "GDG VITB Check-in",
+  "short_name": "GDG Check-in",
+  "description": "Event Check-in and Attendance Management Platform for Google Developer Groups On Campus, Vishnu Institute of Technology, Bhimavaram.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F8FAFD",
+  "theme_color": "#4285F4",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/gdg-favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
