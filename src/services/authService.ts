@@ -209,6 +209,11 @@ export const signInWithGoogle = async (): Promise<AuthUser> => {
     if (code === 'auth/network-request-failed') {
       throw new Error('Network error while connecting to Google Sign-In. Check your connection.');
     }
+    if (code === 'auth/unauthorized-domain') {
+      throw new Error(
+        `This domain (${window.location.hostname}) is not authorized in Firebase Authentication. Add it under Firebase Console → Authentication → Settings → Authorized domains.`,
+      );
+    }
     throw err;
   }
 
